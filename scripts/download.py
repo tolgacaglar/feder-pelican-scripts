@@ -14,6 +14,7 @@ from pelican_common import (
     DATA_DIR,
     Progress,
     base_parser,
+    check_folders_exist,
     load_config,
     local_totals,
     log,
@@ -37,9 +38,13 @@ def main() -> int:
     log.info("Downloading %d folder(s) from %s%s into %s",
              len(folders), cfg.source.federation, cfg.source.namespace, DATA_DIR)
 
+    if args.dry_run:
+        log.warning("DRY RUN: listing what would be transferred; nothing will be copied")
     results: dict[str, list[str]] = {}
     DATA_DIR.mkdir(exist_ok=True)
     with token_file(token) as tok:
+        # Verify every configured folder exists before touching data/ or downloading.
+        check_folders_exist(cfg.source, folders, tok)
         for i, folder in enumerate(folders, 1):
             src = cfg.source.url(folder)
             dest = DATA_DIR / folder
@@ -75,7 +80,7 @@ def main() -> int:
                 log.exception("%s: unexpected error", folder)
                 results[folder] = [f"{folder}: {exc}"]
 
-    return summarize(results, logfile)
+    return summarize(results, logfile, args.dry_run)
 
 
 if __name__ == "__main__":

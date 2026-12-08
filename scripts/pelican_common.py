@@ -22,7 +22,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = REPO_ROOT / "config" / "transfer.toml"
@@ -158,6 +158,57 @@ def remote_stat(url: str, tokfile: str, checksum: bool) -> dict:
     if not lines:
         raise RuntimeError(f"unexpected stat output: {res.stdout.strip()!r}")
     return json.loads(lines[-1])
+
+
+def remote_collections(url: str, tokfile: str) -> set[str]:
+    """Names of the sub-folders (one level) directly under a remote collection.
+
+    Raises RuntimeError if the collection can't be listed.
+    """
+    res = subprocess.run([pelican_bin(), "object", "ls", "-C", "--json", "-t", tokfile, url],
+                         capture_output=True, text=True)
+    lines = [l for l in res.stdout.splitlines() if l.strip().startswith("[")]
+    if res.returncode != 0 or not lines:
+        msg = (res.stderr or res.stdout).strip().splitlines()
+        raise RuntimeError(msg[-1] if msg else f"exit code {res.returncode}")
+    return {PurePosixPath(str(n)).name for n in json.loads(lines[-1])}
+
+
+def check_folders_exist(endpoint: "Endpoint", folders: list[str], tokfile: str) -> None:
+    """Stop the run unless every folder exists as a collection on `endpoint`.
+
+    Lists each parent collection once (the namespace itself for top-level names)
+    and compares names exactly (case-sensitive). Exits with status 2 on any miss.
+    """
+    by_parent: dict[str, list[str]] = {}
+    for f in folders:
+        parent, _, name = f.rpartition("/")
+        by_parent.setdefault(parent, []).append(name)
+
+    missing: list[str] = []
+    for parent, names in sorted(by_parent.items()):
+        url = endpoint.url(parent) if parent else f"{endpoint.federation}{endpoint.namespace}"
+        try:
+            available = remote_collections(url, tokfile)
+        except RuntimeError as exc:
+            log.error("Cannot list %s: %s", url, exc)
+            sys.exit("Pre-check failed: could not list the source; nothing was downloaded.")
+        log.info("Pre-check: %s has %d folder(s)", url, len(available))
+        for name in names:
+            if name not in available:
+                full = f"{parent}/{name}" if parent else name
+                missing.append(full)
+                close = sorted(a for a in available if a.lower() == name.lower())
+                hint = f" (did you mean {close[0]!r}?)" if close else ""
+                log.error("Not found in source: %s%s", full, hint)
+        if any(n not in available for n in names):
+            log.error("Available under %s: %s", url, ", ".join(sorted(available)) or "(none)")
+
+    if missing:
+        log.error("Pre-check failed: %d folder(s) in the config are not in the source: %s",
+                  len(missing), ", ".join(missing))
+        sys.exit(2)
+    log.info("Pre-check passed: all %d folder(s) exist in the source", len(folders))
 
 
 def remote_totals(url: str, tokfile: str) -> tuple[int, int] | None:
@@ -338,9 +389,11 @@ def setup_logging(name: str) -> Path:
     return logfile
 
 
-def summarize(results: dict[str, list[str]], logfile: Path) -> int:
+def summarize(results: dict[str, list[str]], logfile: Path, dry_run: bool = False) -> int:
     failed = {f: p for f, p in results.items() if p}
     log.info("=" * 60)
+    if dry_run:
+        log.warning("DRY RUN: nothing was transferred, deleted or verified")
     log.info("Done: %d folder(s) ok, %d with problems", len(results) - len(failed), len(failed))
     for folder, problems in failed.items():
         log.error("[%s]", folder)

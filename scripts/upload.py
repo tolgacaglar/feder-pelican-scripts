@@ -37,6 +37,8 @@ def main() -> int:
     log.info("Uploading %d folder(s) from %s to %s%s",
              len(folders), DATA_DIR, cfg.target.federation, cfg.target.namespace)
 
+    if args.dry_run:
+        log.warning("DRY RUN: listing what would be transferred; nothing will be copied")
     results: dict[str, list[str]] = {}
     with token_file(token) as tok:
         for i, folder in enumerate(folders, 1):
@@ -77,7 +79,7 @@ def main() -> int:
                 log.exception("%s: unexpected error", folder)
                 results[folder] = [f"{folder}: {exc}"]
 
-    return summarize(results, logfile)
+    return summarize(results, logfile, args.dry_run)
 
 
 if __name__ == "__main__":
