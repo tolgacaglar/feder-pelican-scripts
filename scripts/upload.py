@@ -9,9 +9,23 @@ Needs BEARER_TOKEN with write access to the target namespace.
 
 import sys
 
-from pelican_common import (DATA_DIR, base_parser, load_config, log, read_token,
-                            run_pelican, select_folders, setup_logging, summarize,
-                            token_file, verify_folder)
+from pelican_common import (
+    DATA_DIR,
+    Progress,
+    base_parser,
+    human_bytes,
+    load_config,
+    local_totals,
+    log,
+    read_token,
+    remote_totals,
+    run_pelican,
+    select_folders,
+    setup_logging,
+    summarize,
+    token_file,
+    verify_folder,
+)
 
 
 def main() -> int:
@@ -40,9 +54,18 @@ def main() -> int:
                 if args.verify:
                     # Target reports a checksum of what it received; pelican compares it.
                     cmd += ["--require-checksum", "--checksum-algorithm", "md5"]
+                progress = None
                 if args.dry_run:
                     cmd.append("--dry-run")
-                if not run_pelican([*cmd, str(src), dest]):
+                elif args.progress_interval > 0:
+                    # Progress is measured by listing the target, so it advances
+                    # as files complete (a file in flight isn't visible yet).
+                    total = local_totals(src)
+                    log.info("%s: %d file(s), %s to upload", folder, total[1],
+                             human_bytes(total[0]))
+                    progress = Progress(folder, lambda: remote_totals(dest, tok) or (0, 0),
+                                        total, args.progress_interval)
+                if not run_pelican([*cmd, str(src), dest], progress):
                     results[folder] = [f"{folder}: pelican put failed (see log)"]
                     continue
                 if args.dry_run or (args.no_size_check and not args.verify):

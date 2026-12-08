@@ -10,9 +10,22 @@ Needs BEARER_TOKEN with read access to the source namespace.
 import shutil
 import sys
 
-from pelican_common import (DATA_DIR, base_parser, load_config, log, read_token,
-                            run_pelican, select_folders, setup_logging, summarize,
-                            token_file, verify_folder)
+from pelican_common import (
+    DATA_DIR,
+    Progress,
+    base_parser,
+    load_config,
+    local_totals,
+    log,
+    read_token,
+    remote_totals,
+    run_pelican,
+    select_folders,
+    setup_logging,
+    summarize,
+    token_file,
+    verify_folder,
+)
 
 
 def main() -> int:
@@ -39,9 +52,18 @@ def main() -> int:
                 dest.parent.mkdir(parents=True, exist_ok=True)
 
                 cmd = ["object", "get", "-r", "-t", tok]
+                progress = None
                 if args.dry_run:
                     cmd.append("--dry-run")
-                if not run_pelican([*cmd, src, str(dest)]):
+                elif args.progress_interval > 0:
+                    total = remote_totals(src, tok)
+                    if total:
+                        log.info("%s: %d file(s) to download", folder, total[1])
+                    else:
+                        log.warning("%s: could not list source; progress without totals", folder)
+                    progress = Progress(folder, lambda: local_totals(dest), total,
+                                        args.progress_interval)
+                if not run_pelican([*cmd, src, str(dest)], progress):
                     results[folder] = [f"{folder}: pelican get failed (see log)"]
                     continue
                 if args.dry_run or (args.no_size_check and not args.verify):

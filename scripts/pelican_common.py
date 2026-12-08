@@ -15,7 +15,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import tomllib
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -117,17 +120,26 @@ def pelican_bin() -> str:
     return exe
 
 
-def run_pelican(args: list[str]) -> bool:
-    """Run a pelican command, streaming its output into the log. True on success."""
+def run_pelican(args: list[str], progress: "Progress | None" = None) -> bool:
+    """Run a pelican command, streaming its output into the log. True on success.
+
+    If a Progress is given it reports periodically while the command runs.
+    """
     cmd = [pelican_bin(), *args]
     log.info("$ %s", " ".join(cmd))
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert proc.stdout is not None
-    for line in proc.stdout:
-        line = line.rstrip()
-        if line:
-            log.info("  pelican: %s", line)
-    rc = proc.wait()
+    if progress:
+        progress.start()
+    try:
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line:
+                log.info("  pelican: %s", line)
+        rc = proc.wait()
+    finally:
+        if progress:
+            progress.stop()
     if rc != 0:
         log.error("pelican exited with code %d", rc)
     return rc == 0
@@ -146,6 +158,99 @@ def remote_stat(url: str, tokfile: str, checksum: bool) -> dict:
     if not lines:
         raise RuntimeError(f"unexpected stat output: {res.stdout.strip()!r}")
     return json.loads(lines[-1])
+
+
+def remote_totals(url: str, tokfile: str) -> tuple[int, int] | None:
+    """(total bytes, file count) of a remote collection, or None if it can't be listed."""
+    res = subprocess.run([pelican_bin(), "object", "ls", "-r", "-O", "-l", "--json",
+                          "-t", tokfile, url], capture_output=True, text=True)
+    if res.returncode != 0:
+        return None
+    lines = [l for l in res.stdout.splitlines() if l.strip().startswith("[")]
+    if not lines:
+        return None
+    try:
+        entries = json.loads(lines[-1])
+    except json.JSONDecodeError:
+        return None
+    files = [e for e in entries if not e.get("IsCollection")]
+    return sum(int(e.get("Size") or 0) for e in files), len(files)
+
+
+def local_totals(path: Path) -> tuple[int, int]:
+    """(total bytes, file count) under a local directory; missing dir counts as empty."""
+    total = count = 0
+    for root, _dirs, names in os.walk(path):
+        for name in names:
+            with contextlib.suppress(OSError):
+                total += os.stat(os.path.join(root, name)).st_size
+                count += 1
+    return total, count
+
+
+def human_bytes(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1000 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1000
+    return f"{n:.1f} TB"
+
+
+class Progress:
+    """Logs '<label>: done / total (pct), files, rate' every `interval` seconds.
+
+    `measure` returns (bytes, files) transferred so far; `total` is the expected
+    (bytes, files), or None if unknown.
+    """
+
+    def __init__(self, label: str, measure: Callable[[], tuple[int, int] | None],
+                 total: tuple[int, int] | None, interval: float):
+        self.label, self.measure, self.total, self.interval = label, measure, total, interval
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._t0 = 0.0
+        self._baseline = 0
+
+    def start(self) -> None:
+        if self.interval <= 0:
+            return
+        self._t0 = time.monotonic()
+        first = self.measure()
+        self._baseline = first[0] if first else 0
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join()
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval):
+            try:
+                self.report()
+            except Exception as exc:  # noqa: BLE001 - progress must never break a transfer
+                log.debug("progress check failed: %s", exc)
+
+    def report(self) -> None:
+        now = self.measure()
+        if now is None:
+            log.info("%s: progress unavailable", self.label)
+            return
+        done_b, done_f = now
+        elapsed = max(time.monotonic() - self._t0, 1e-6)
+        rate = max(done_b - self._baseline, 0) / elapsed
+        if self.total:
+            tot_b, tot_f = self.total
+            pct = 100 * done_b / tot_b if tot_b else 100.0
+            msg = (f"{human_bytes(done_b)} / {human_bytes(tot_b)} ({pct:.0f}%), "
+                   f"{done_f}/{tot_f} files, {human_bytes(rate)}/s")
+            if rate > 0 and tot_b > done_b:
+                eta = int((tot_b - done_b) / rate)
+                msg += f", ETA {eta // 3600}h{eta % 3600 // 60:02d}m{eta % 60:02d}s"
+        else:
+            msg = f"{human_bytes(done_b)}, {done_f} files, {human_bytes(rate)}/s"
+        log.info("%s: %s", self.label, msg)
 
 
 def local_md5(path: Path) -> str:
@@ -203,6 +308,8 @@ def base_parser(description: str) -> argparse.ArgumentParser:
                     help="also compare md5 checksums (slower; origins must support it)")
     ap.add_argument("--no-size-check", action="store_true",
                     help="skip the post-transfer size comparison")
+    ap.add_argument("--progress-interval", type=float, default=30, metavar="SECONDS",
+                    help="seconds between progress lines during a transfer; 0 disables (default: 30)")
     ap.add_argument("--workers", type=int, default=8,
                     help="parallel stat calls during verification (default: 8)")
     return ap
