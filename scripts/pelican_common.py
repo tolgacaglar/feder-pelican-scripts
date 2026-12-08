@@ -1,28 +1,37 @@
 """Shared helpers for the OSDF copy scripts (download.py / upload.py).
 
-Transfers are done with the `pelican` command-line client. The bearer token is
-read from BEARER_TOKEN (environment or the repo's .env) and handed to pelican
-through a private temporary token file, since `pelican -t` expects a file.
+Transfers use pelicanfs (an fsspec filesystem for Pelican federations), one file
+at a time per worker, so every file is tracked individually:
+
+  * live tqdm progress bars (overall per folder + one per file in flight)
+  * a log line per finished file, plus a periodic summary line per folder
+  * a CSV manifest per run (logs/<script>-<timestamp>-manifest.csv)
+
+Authentication: with --use-token the BEARER_TOKEN from .env / the environment is
+sent as an Authorization header. Without it pelicanfs discovers a token itself,
+which may end in an interactive browser (OIDC device) login.
 """
 
 import argparse
-import contextlib
-import hashlib
-import json
+import csv
+import io
 import logging
 import os
+import re
 import shutil
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 import tomllib
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
+
+from fsspec.callbacks import Callback
+from pelicanfs.core import PelicanFileSystem
+from tqdm import tqdm
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = REPO_ROOT / "config" / "transfer.toml"
@@ -36,14 +45,17 @@ log = logging.getLogger("osdf-copy")
 
 @dataclass(frozen=True)
 class Endpoint:
-    federation: str
-    namespace: str
+    federation: str  # e.g. pelican://osg-htc.org
+    namespace: str   # e.g. /ndp/private/feder
 
-    def url(self, folder: str, rel: str = "") -> str:
-        parts = [self.namespace.strip("/"), folder.strip("/")]
-        if rel:
-            parts.append(rel.strip("/"))
-        return f"{self.federation}/" + "/".join(parts)
+    def path(self, folder: str = "", rel: str = "") -> str:
+        """Namespace path, as pelicanfs takes it: /<namespace>/<folder>/<rel>."""
+        parts = [self.namespace.strip("/"), folder.strip("/"), rel.strip("/")]
+        return "/" + "/".join(p for p in parts if p)
+
+    def url(self, folder: str = "", rel: str = "") -> str:
+        """Full pelican:// URL, for messages."""
+        return self.federation + self.path(folder, rel)
 
 
 @dataclass(frozen=True)
@@ -78,7 +90,7 @@ def load_config(path: Path, need: tuple[str, ...]) -> Config:
     return Config(ends["source"], ends["target"], folders)
 
 
-# --------------------------------------------------------------------------- token
+# --------------------------------------------------------------------------- token / fs
 
 def read_token() -> str:
     token = os.environ.get("BEARER_TOKEN", "").strip()
@@ -93,88 +105,46 @@ def read_token() -> str:
                 token = val.strip().strip("'\"")
     token = token.removeprefix("Bearer ").strip()
     if not token:
-        sys.exit("BEARER_TOKEN not set (put it in .env or the environment)")
+        sys.exit("--use-token given but BEARER_TOKEN is not set (put it in .env or the environment)")
     return token
 
 
-@contextlib.contextmanager
-def token_file(token: str):
-    """Write the token to a 0600 temp file for `pelican -t`, delete it afterwards."""
-    fd, path = tempfile.mkstemp(prefix="pelican-token-")
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            fh.write(token + "\n")
-        yield path
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.remove(path)
+def make_fs(endpoint: Endpoint, token: str | None) -> PelicanFileSystem:
+    kwargs = {"headers": {"Authorization": f"Bearer {token}"}} if token else {}
+    return PelicanFileSystem(endpoint.federation, **kwargs)
 
 
-# --------------------------------------------------------------------------- pelican
+# --------------------------------------------------------------------------- listings
 
-def pelican_bin() -> str:
-    exe = shutil.which("pelican")
-    if not exe:
-        sys.exit("`pelican` CLI not found on PATH")
-    return exe
+def remote_files(fs: PelicanFileSystem, path: str) -> dict[str, int]:
+    """{relative path: size} of every file under a remote collection.
 
-
-def run_pelican(args: list[str], progress: "Progress | None" = None) -> bool:
-    """Run a pelican command, streaming its output into the log. True on success.
-
-    If a Progress is given it reports periodically while the command runs.
+    Raises FileNotFoundError if the collection doesn't exist.
     """
-    cmd = [pelican_bin(), *args]
-    log.info("$ %s", " ".join(cmd))
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    assert proc.stdout is not None
-    if progress:
-        progress.start()
-    try:
-        for line in proc.stdout:
-            line = line.rstrip()
-            if line:
-                log.info("  pelican: %s", line)
-        rc = proc.wait()
-    finally:
-        if progress:
-            progress.stop()
-    if rc != 0:
-        log.error("pelican exited with code %d", rc)
-    return rc == 0
+    base = path.rstrip("/") + "/"
+    found = fs.find(path, detail=True)
+    return {name[len(base):]: int(info.get("size") or 0)
+            for name, info in found.items()
+            if info.get("type") != "directory" and name.startswith(base)}
 
 
-def remote_stat(url: str, tokfile: str, checksum: bool) -> dict:
-    args = [pelican_bin(), "object", "stat", "--json", "-t", tokfile]
-    if checksum:
-        args += ["--checksums", "md5"]
-    res = subprocess.run([*args, url], capture_output=True, text=True)
-    if res.returncode != 0:
-        msg = (res.stderr or res.stdout).strip().splitlines()
-        raise RuntimeError(msg[-1] if msg else f"exit code {res.returncode}")
-    # The JSON object is the last non-empty line; log lines may precede it.
-    lines = [l for l in res.stdout.splitlines() if l.strip().startswith("{")]
-    if not lines:
-        raise RuntimeError(f"unexpected stat output: {res.stdout.strip()!r}")
-    return json.loads(lines[-1])
+def local_files(path: Path) -> dict[str, int]:
+    """{relative posix path: size} of every file under a local directory."""
+    out = {}
+    for root, _dirs, names in os.walk(path):
+        for name in names:
+            p = Path(root, name)
+            out[p.relative_to(path).as_posix()] = p.stat().st_size
+    return out
 
 
-def remote_collections(url: str, tokfile: str) -> set[str]:
-    """Names of the sub-folders (one level) directly under a remote collection.
-
-    Raises RuntimeError if the collection can't be listed.
-    """
-    res = subprocess.run([pelican_bin(), "object", "ls", "-C", "--json", "-t", tokfile, url],
-                         capture_output=True, text=True)
-    lines = [l for l in res.stdout.splitlines() if l.strip().startswith("[")]
-    if res.returncode != 0 or not lines:
-        msg = (res.stderr or res.stdout).strip().splitlines()
-        raise RuntimeError(msg[-1] if msg else f"exit code {res.returncode}")
-    return {PurePosixPath(str(n)).name for n in json.loads(lines[-1])}
+def remote_subfolders(fs: PelicanFileSystem, path: str) -> set[str]:
+    """Names of the sub-collections directly under a remote collection."""
+    return {PurePosixPath(e["name"].rstrip("/")).name
+            for e in fs.ls(path, detail=True) if e.get("type") == "directory"}
 
 
-def check_folders_exist(endpoint: "Endpoint", folders: list[str], tokfile: str) -> None:
+def check_folders_exist(fs: PelicanFileSystem, endpoint: Endpoint, folders: list[str]) -> None:
     """Stop the run unless every folder exists as a collection on `endpoint`.
 
     Lists each parent collection once (the namespace itself for top-level names)
@@ -187,21 +157,23 @@ def check_folders_exist(endpoint: "Endpoint", folders: list[str], tokfile: str) 
 
     missing: list[str] = []
     for parent, names in sorted(by_parent.items()):
-        url = endpoint.url(parent) if parent else f"{endpoint.federation}{endpoint.namespace}"
+        url = endpoint.url(parent)
         try:
-            available = remote_collections(url, tokfile)
-        except RuntimeError as exc:
-            log.error("Cannot list %s: %s", url, exc)
+            available = remote_subfolders(fs, endpoint.path(parent))
+        except FileNotFoundError:
+            available = set()
+        except Exception as exc:  # noqa: BLE001
+            log.error("Cannot list %s: %s: %s", url, type(exc).__name__, exc)
             sys.exit("Pre-check failed: could not list the source; nothing was downloaded.")
         log.info("Pre-check: %s has %d folder(s)", url, len(available))
-        for name in names:
-            if name not in available:
-                full = f"{parent}/{name}" if parent else name
-                missing.append(full)
-                close = sorted(a for a in available if a.lower() == name.lower())
-                hint = f" (did you mean {close[0]!r}?)" if close else ""
-                log.error("Not found in source: %s%s", full, hint)
-        if any(n not in available for n in names):
+        bad = [n for n in names if n not in available]
+        for name in bad:
+            full = f"{parent}/{name}" if parent else name
+            missing.append(full)
+            close = sorted(a for a in available if a.lower() == name.lower())
+            hint = f" (did you mean {close[0]!r}?)" if close else ""
+            log.error("Not found in source: %s%s", full, hint)
+        if bad:
             log.error("Available under %s: %s", url, ", ".join(sorted(available)) or "(none)")
 
     if missing:
@@ -211,33 +183,7 @@ def check_folders_exist(endpoint: "Endpoint", folders: list[str], tokfile: str) 
     log.info("Pre-check passed: all %d folder(s) exist in the source", len(folders))
 
 
-def remote_totals(url: str, tokfile: str) -> tuple[int, int] | None:
-    """(total bytes, file count) of a remote collection, or None if it can't be listed."""
-    res = subprocess.run([pelican_bin(), "object", "ls", "-r", "-O", "-l", "--json",
-                          "-t", tokfile, url], capture_output=True, text=True)
-    if res.returncode != 0:
-        return None
-    lines = [l for l in res.stdout.splitlines() if l.strip().startswith("[")]
-    if not lines:
-        return None
-    try:
-        entries = json.loads(lines[-1])
-    except json.JSONDecodeError:
-        return None
-    files = [e for e in entries if not e.get("IsCollection")]
-    return sum(int(e.get("Size") or 0) for e in files), len(files)
-
-
-def local_totals(path: Path) -> tuple[int, int]:
-    """(total bytes, file count) under a local directory; missing dir counts as empty."""
-    total = count = 0
-    for root, _dirs, names in os.walk(path):
-        for name in names:
-            with contextlib.suppress(OSError):
-                total += os.stat(os.path.join(root, name)).st_size
-                count += 1
-    return total, count
-
+# --------------------------------------------------------------------------- tracking
 
 def human_bytes(n: float) -> str:
     for unit in ("B", "KB", "MB", "GB", "TB"):
@@ -247,122 +193,327 @@ def human_bytes(n: float) -> str:
     return f"{n:.1f} TB"
 
 
-class Progress:
-    """Logs '<label>: done / total (pct), files, rate' every `interval` seconds.
+def human_secs(s: float) -> str:
+    s = int(s)
+    return f"{s // 3600}h{s % 3600 // 60:02d}m{s % 60:02d}s"
 
-    `measure` returns (bytes, files) transferred so far; `total` is the expected
-    (bytes, files), or None if unknown.
-    """
 
-    def __init__(self, label: str, measure: Callable[[], tuple[int, int] | None],
-                 total: tuple[int, int] | None, interval: float):
-        self.label, self.measure, self.total, self.interval = label, measure, total, interval
+class Manifest:
+    """CSV with one row per file, appended (and flushed) as each file finishes."""
+
+    FIELDS = ["folder", "file", "source", "destination", "expected_size", "actual_size",
+              "status", "attempts", "started", "finished", "seconds", "error"]
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._fh = open(path, "w", newline="")
+        self._w = csv.DictWriter(self._fh, fieldnames=self.FIELDS)
+        self._w.writeheader()
+        self._lock = threading.Lock()
+
+    def row(self, **kw) -> None:
+        with self._lock:
+            self._w.writerow({k: kw.get(k, "") for k in self.FIELDS})
+            self._fh.flush()
+
+    def close(self) -> None:
+        self._fh.close()
+
+
+@dataclass
+class Item:
+    rel: str   # path relative to the folder
+    src: str   # remote namespace path or local path
+    dst: str   # local path or remote namespace path
+    size: int  # expected size in bytes
+
+
+class FolderTracker:
+    """Progress for one folder: overall tqdm bar, counters and periodic summary lines."""
+
+    def __init__(self, folder: str, total_bytes: int, total_files: int, interval: float):
+        self.folder, self.total_bytes, self.total_files = folder, total_bytes, total_files
+        self.done_bytes = 0
+        self.done_files = 0
+        self.failed_files = 0
+        self.lock = threading.Lock()
+        self.t0 = time.monotonic()
+        self.bar = tqdm(total=total_bytes, unit="B", unit_scale=True, unit_divisor=1000,
+                        desc=folder, position=0, dynamic_ncols=True, disable=None)
         self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._t0 = 0.0
-        self._baseline = 0
+        self._thread = None
+        if interval > 0:
+            self._thread = threading.Thread(target=self._periodic, args=(interval,), daemon=True)
+            self._thread.start()
 
-    def start(self) -> None:
-        if self.interval <= 0:
-            return
-        self._t0 = time.monotonic()
-        first = self.measure()
-        self._baseline = first[0] if first else 0
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
+    def add_bytes(self, n: int) -> None:
+        with self.lock:
+            self.done_bytes += n
+        self.bar.update(n)
 
-    def stop(self) -> None:
+    def file_done(self, ok: bool) -> None:
+        with self.lock:
+            if ok:
+                self.done_files += 1
+            else:
+                self.failed_files += 1
+        self.bar.set_postfix_str(f"{self.done_files}/{self.total_files} files"
+                                 + (f", {self.failed_files} failed" if self.failed_files else ""))
+
+    def summary(self) -> str:
+        with self.lock:
+            b, f, x = self.done_bytes, self.done_files, self.failed_files
+        elapsed = max(time.monotonic() - self.t0, 1e-6)
+        rate = b / elapsed
+        pct = 100 * b / self.total_bytes if self.total_bytes else 100.0
+        msg = (f"{human_bytes(b)} / {human_bytes(self.total_bytes)} ({pct:.0f}%), "
+               f"{f}/{self.total_files} files, {human_bytes(rate)}/s")
+        if x:
+            msg += f", {x} failed"
+        if rate > 0 and self.total_bytes > b:
+            msg += f", ETA {human_secs((self.total_bytes - b) / rate)}"
+        return msg
+
+    def _periodic(self, interval: float) -> None:
+        while not self._stop.wait(interval):
+            log.info("%s: %s", self.folder, self.summary())
+
+    def close(self) -> None:
         self._stop.set()
         if self._thread:
             self._thread.join()
-
-    def _run(self) -> None:
-        while not self._stop.wait(self.interval):
-            try:
-                self.report()
-            except Exception as exc:  # noqa: BLE001 - progress must never break a transfer
-                log.debug("progress check failed: %s", exc)
-
-    def report(self) -> None:
-        now = self.measure()
-        if now is None:
-            log.info("%s: progress unavailable", self.label)
-            return
-        done_b, done_f = now
-        elapsed = max(time.monotonic() - self._t0, 1e-6)
-        rate = max(done_b - self._baseline, 0) / elapsed
-        if self.total:
-            tot_b, tot_f = self.total
-            pct = 100 * done_b / tot_b if tot_b else 100.0
-            msg = (f"{human_bytes(done_b)} / {human_bytes(tot_b)} ({pct:.0f}%), "
-                   f"{done_f}/{tot_f} files, {human_bytes(rate)}/s")
-            if rate > 0 and tot_b > done_b:
-                eta = int((tot_b - done_b) / rate)
-                msg += f", ETA {eta // 3600}h{eta % 3600 // 60:02d}m{eta % 60:02d}s"
-        else:
-            msg = f"{human_bytes(done_b)}, {done_f} files, {human_bytes(rate)}/s"
-        log.info("%s: %s", self.label, msg)
+        self.bar.close()
 
 
-def local_md5(path: Path) -> str:
-    with open(path, "rb") as fh:
-        return hashlib.file_digest(fh, "md5").hexdigest()
+class _FileCallback(Callback):
+    """fsspec callback: feeds byte progress into a per-file bar and the folder tracker."""
+
+    def __init__(self, tracker: FolderTracker, label: str, size: int):
+        super().__init__(size=size)
+        self.tracker = tracker
+        self.sent = 0  # bytes reported to the tracker for this attempt
+        self.bar = tqdm(total=size, unit="B", unit_scale=True, unit_divisor=1000,
+                        desc=label[-40:], leave=False, dynamic_ncols=True, disable=None)
+
+    def call(self, *args, **kwargs):
+        delta = (self.value or 0) - self.sent
+        if delta:
+            self.sent += delta
+            self.bar.update(delta)
+            self.tracker.add_bytes(delta)
+
+    def rollback(self) -> None:
+        """Undo this attempt's bytes (before a retry or on failure)."""
+        if self.sent:
+            self.tracker.add_bytes(-self.sent)
+            self.bar.reset()
+        self.sent = 0
+        self.value = 0
+
+    def close(self) -> None:
+        self.bar.close()
 
 
-def verify_folder(local_dir: Path, remote: Endpoint, folder: str, tokfile: str,
-                  checksum: bool, workers: int) -> list[str]:
-    """Compare every local file under local_dir with its remote counterpart.
+def transfer_items(folder: str, items: list[Item], transfer: Callable[[Item, Callback], None],
+                   check_size: Callable[[Item], int] | None, manifest: Manifest, *,
+                   jobs: int, retries: int, interval: float) -> list[str]:
+    """Copy every item with retries, tracking each file. Returns problem strings.
 
-    Always compares sizes; with checksum=True also compares md5.
-    Returns a list of human-readable problems (empty means all good).
+    `transfer(item, callback)` copies one file; `check_size(item)` returns the size
+    found at the destination afterwards (None disables the size check).
     """
-    files = sorted(p for p in local_dir.rglob("*") if p.is_file())
-    if not files:
-        return [f"{folder}: no local files found under {local_dir}"]
+    total = sum(i.size for i in items)
+    log.info("%s: %d file(s), %s to transfer", folder, len(items), human_bytes(total))
+    tracker = FolderTracker(folder, total, len(items), interval)
 
-    def check(p: Path) -> str | None:
-        rel = p.relative_to(local_dir).as_posix()
-        url = remote.url(folder, rel)
+    def one(item: Item) -> str | None:
+        started = datetime.now()
+        t0 = time.monotonic()
+        err = ""
+        actual: int | str = ""
+        attempts = 0
+        cb = _FileCallback(tracker, item.rel, item.size)
         try:
-            info = remote_stat(url, tokfile, checksum)
-        except Exception as exc:  # noqa: BLE001 - report and keep going
-            return f"{folder}/{rel}: stat failed: {exc}"
-        size = p.stat().st_size
-        if info.get("Size") != size:
-            return f"{folder}/{rel}: size mismatch local={size} remote={info.get('Size')}"
-        if checksum:
-            remote_md5 = (info.get("checksums") or {}).get("md5")
-            if not remote_md5:
-                return f"{folder}/{rel}: remote did not return an md5 checksum"
-            if remote_md5 != local_md5(p):
-                return f"{folder}/{rel}: md5 mismatch"
-        return None
+            for attempts in range(1, retries + 2):
+                try:
+                    transfer(item, cb)
+                    if check_size:
+                        actual = check_size(item)
+                        if actual != item.size:
+                            raise RuntimeError(f"size mismatch: expected {item.size}, got {actual}")
+                    # Account for any bytes the transfer didn't report through the callback.
+                    if cb.sent != item.size:
+                        tracker.add_bytes(item.size - cb.sent)
+                        cb.sent = item.size
+                    err = ""
+                    break
+                except Exception as exc:  # noqa: BLE001 - retry, then record the failure
+                    cb.rollback()
+                    err = f"{type(exc).__name__}: {exc}"
+                    if attempts <= retries:
+                        log.warning("%s/%s: attempt %d failed (%s); retrying",
+                                    folder, item.rel, attempts, err)
+                        time.sleep(min(5 * attempts, 30))
+        finally:
+            cb.close()
+        secs = time.monotonic() - t0
+        ok = not err
+        tracker.file_done(ok)
+        manifest.row(folder=folder, file=item.rel, source=item.src, destination=item.dst,
+                     expected_size=item.size, actual_size=actual,
+                     status="ok" if ok else "failed", attempts=attempts,
+                     started=started.isoformat(timespec="seconds"),
+                     finished=datetime.now().isoformat(timespec="seconds"),
+                     seconds=f"{secs:.1f}", error=err)
+        if ok:
+            log.info("OK   %s/%s  %s in %.1fs (%s/s)", folder, item.rel, human_bytes(item.size),
+                     secs, human_bytes(item.size / max(secs, 1e-6)))
+            return None
+        log.error("FAIL %s/%s  %s", folder, item.rel, err)
+        return f"{folder}/{item.rel}: {err}"
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        problems = [r for r in pool.map(check, files) if r]
-    log.info("%s: verified %d file(s) (%s), %d problem(s)",
-             folder, len(files), "size+md5" if checksum else "size", len(problems))
+    problems: list[str] = []
+    try:
+        if items:
+            # First file on its own: if a token has to be obtained (possibly via a
+            # browser login) it happens once, not in every worker at the same time.
+            if (p := one(items[0])):
+                problems.append(p)
+            with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+                for fut in as_completed([pool.submit(one, it) for it in items[1:]]):
+                    if (p := fut.result()):
+                        problems.append(p)
+    finally:
+        tracker.close()
+    log.info("%s: finished: %s", folder, tracker.summary())
     return problems
 
 
-# --------------------------------------------------------------------------- cli / logging
+def log_dry_run(folder: str, items: list[Item], manifest: Manifest) -> None:
+    for it in items:
+        log.info("would copy %s -> %s (%s)", it.src, it.dst, human_bytes(it.size))
+        manifest.row(folder=folder, file=it.rel, source=it.src, destination=it.dst,
+                     expected_size=it.size, status="dry-run")
+    log.info("%s: would copy %d file(s), %s", folder, len(items),
+             human_bytes(sum(i.size for i in items)))
+
+
+def rmtree_if_exists(path: Path) -> None:
+    if path.exists():
+        log.info("removing existing %s (re-download)", path)
+        shutil.rmtree(path)
+
+
+# --------------------------------------------------------------------------- output / logging
+
+_JWT = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*")
+
+
+class _RedactingStdout(io.TextIOBase):
+    """Wraps stdout so bearer tokens (JWTs) are never echoed to the terminal.
+
+    pelicanfs echoes the output of its OIDC login helper, and its own token filter can
+    miss a token split across reads. Text is held until a newline (or a flush with no
+    possible token in it) and JWTs are replaced before reaching the real stdout.
+    """
+
+    class _Bytes:
+        def __init__(self, outer):
+            self.outer = outer
+
+        def write(self, b: bytes) -> int:
+            self.outer.write(b.decode("utf-8", errors="replace"))
+            return len(b)
+
+        def flush(self) -> None:
+            self.outer.flush()
+
+    def __init__(self, real):
+        self.real = real
+        self.buf = ""
+        self.lock = threading.Lock()
+        self.buffer = self._Bytes(self)
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, s: str) -> int:
+        with self.lock:
+            self.buf += s
+            if "\n" in self.buf:
+                head, _, self.buf = self.buf.rpartition("\n")
+                self.real.write(_JWT.sub("[TOKEN_REDACTED]", head + "\n"))
+        return len(s)
+
+    def flush(self) -> None:
+        with self.lock:
+            if self.buf and "eyJ" not in self.buf:
+                self.real.write(self.buf)
+                self.buf = ""
+            self.real.flush()
+
+    def isatty(self) -> bool:
+        return self.real.isatty()
+
+    def fileno(self) -> int:
+        return self.real.fileno()
+
+
+class _TqdmHandler(logging.StreamHandler):
+    """Console log handler that prints above the progress bars instead of through them."""
+
+    def emit(self, record):
+        try:
+            tqdm.write(self.format(record), file=sys.stderr)
+        except Exception:  # noqa: BLE001
+            self.handleError(record)
+
+
+def setup_logging(name: str) -> tuple[Path, Manifest]:
+    if not isinstance(sys.stdout, _RedactingStdout):
+        sys.stdout = _RedactingStdout(sys.stdout)
+    LOG_DIR.mkdir(exist_ok=True)
+    stamp = f"{datetime.now():%Y%m%d-%H%M%S}"
+    logfile = LOG_DIR / f"{name}-{stamp}.log"
+    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S")
+    fh = logging.FileHandler(logfile)
+    sh = _TqdmHandler()
+    for h in (fh, sh):
+        h.setFormatter(fmt)
+        log.addHandler(h)
+    log.setLevel(logging.INFO)
+    log.propagate = False
+    # pelicanfs/fsspec warnings go to the same places; their debug output can contain tokens.
+    for lib in ("pelicanfs", "fsspec"):
+        lg = logging.getLogger(lib)
+        lg.setLevel(logging.WARNING)
+        lg.addHandler(fh)
+        lg.addHandler(sh)
+        lg.propagate = False
+    return logfile, Manifest(LOG_DIR / f"{name}-{stamp}-manifest.csv")
+
+
+# --------------------------------------------------------------------------- cli / summary
 
 def base_parser(description: str) -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=description)
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG,
                     help=f"config file (default: {DEFAULT_CONFIG.relative_to(REPO_ROOT)})")
+    ap.add_argument("--use-token", action="store_true",
+                    help="authenticate with BEARER_TOKEN from .env or the environment "
+                         "(default: no token; pelicanfs may ask for a browser login)")
     ap.add_argument("--only", nargs="+", metavar="FOLDER",
                     help="process only these folders from the config")
     ap.add_argument("--dry-run", action="store_true",
-                    help="pass --dry-run to pelican; nothing is transferred or deleted")
-    ap.add_argument("--verify", action="store_true",
-                    help="also compare md5 checksums (slower; origins must support it)")
+                    help="list what would be copied; nothing is transferred or deleted")
+    ap.add_argument("--jobs", type=int, default=4,
+                    help="files transferred in parallel (default: 4)")
+    ap.add_argument("--retries", type=int, default=2,
+                    help="extra attempts per file after a failure (default: 2)")
     ap.add_argument("--no-size-check", action="store_true",
-                    help="skip the post-transfer size comparison")
+                    help="skip comparing each file's size at the destination")
     ap.add_argument("--progress-interval", type=float, default=30, metavar="SECONDS",
-                    help="seconds between progress lines during a transfer; 0 disables (default: 30)")
-    ap.add_argument("--workers", type=int, default=8,
-                    help="parallel stat calls during verification (default: 8)")
+                    help="seconds between progress summary lines; 0 disables (default: 30)")
     return ap
 
 
@@ -376,28 +527,20 @@ def select_folders(cfg: Config, only: list[str] | None) -> list[str]:
     return wanted
 
 
-def setup_logging(name: str) -> Path:
-    LOG_DIR.mkdir(exist_ok=True)
-    logfile = LOG_DIR / f"{name}-{datetime.now():%Y%m%d-%H%M%S}.log"
-    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S")
-    fh = logging.FileHandler(logfile)
-    sh = logging.StreamHandler()
-    for h in (fh, sh):
-        h.setFormatter(fmt)
-        log.addHandler(h)
-    log.setLevel(logging.INFO)
-    return logfile
-
-
-def summarize(results: dict[str, list[str]], logfile: Path, dry_run: bool = False) -> int:
+def summarize(results: dict[str, list[str]], logfile: Path, manifest: Manifest,
+              dry_run: bool = False) -> int:
+    manifest.close()
     failed = {f: p for f, p in results.items() if p}
     log.info("=" * 60)
     if dry_run:
-        log.warning("DRY RUN: nothing was transferred, deleted or verified")
+        log.warning("DRY RUN: nothing was transferred or deleted")
     log.info("Done: %d folder(s) ok, %d with problems", len(results) - len(failed), len(failed))
     for folder, problems in failed.items():
-        log.error("[%s]", folder)
-        for p in problems:
+        log.error("[%s] %d problem(s)", folder, len(problems))
+        for p in problems[:20]:
             log.error("    %s", p)
-    log.info("Log: %s", logfile)
+        if len(problems) > 20:
+            log.error("    ... %d more (see manifest)", len(problems) - 20)
+    log.info("Log:      %s", logfile)
+    log.info("Manifest: %s", manifest.path)
     return 1 if failed else 0

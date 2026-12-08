@@ -4,34 +4,52 @@ A repo to keep all the useful scripts used in FEDER, NDP, Pelican
 ## OSDF origin-to-origin copy
 
 Copies folders from a source Pelican federation to a target one, staging them
-locally in `data/` (git-ignored). Uses the `pelican` CLI, which must be on `PATH`.
+locally in `data/` (git-ignored). Transfers use [pelicanfs](https://github.com/PelicanPlatform/pelicanfs).
 
 Environment is managed with [uv](https://docs.astral.sh/uv/): `uv sync` creates
-`.venv` from `pyproject.toml` / `uv.lock`.
+`.venv` from `pyproject.toml` / `uv.lock`. (`aiowebdav2` is pinned below 1.0:
+pelicanfs 1.5.0 can't list folders with 1.x.)
 
 1. Fill in `config/transfer.toml`: source/target federation + namespace, and the
    folder list. Paths become `<federation><namespace>/<folder>`; the target uses
    the same folder layout under its own namespace.
-2. Put the **source** read token in `.env` (see `.env.example`):
-   `BEARER_TOKEN=eyJ...`, then download:
+2. Download. Every folder in the config is first checked to exist in the source;
+   if any is missing, nothing is downloaded. Each folder is then re-downloaded
+   from scratch into `data/<folder>`:
    ```
-   uv run scripts/download.py            # every folder re-downloaded into data/<folder>
+   uv run scripts/download.py [--use-token]
    ```
-3. Swap `.env` to the **target** write token, then upload:
+3. Upload `data/<folder>` to `<target namespace>/<folder>` (writing usually
+   needs a token):
    ```
-   uv run scripts/upload.py              # data/<folder> -> target namespace/<folder>
+   uv run scripts/upload.py --use-token
    ```
+
+Tokens: with `--use-token` the scripts send `BEARER_TOKEN` from `.env` (see
+`.env.example`) or the environment. Without it, pelicanfs finds a token itself,
+which can end in a browser (OIDC device) login prompt. Tokens are hidden from
+terminal output.
 
 Common flags (both scripts):
 
 | flag | effect |
 | --- | --- |
+| `--use-token` | authenticate with `BEARER_TOKEN` (default: no token) |
 | `--only A B` | process only these folders from the config |
-| `--dry-run` | pass `--dry-run` to pelican; nothing transferred or deleted |
-| `--verify` | compare md5 of every file against the remote (origin must support checksums); upload also uses `--require-checksum` |
-| `--no-size-check` | skip the default post-transfer size comparison |
-| `--workers N` | parallel `stat` calls during verification (default 8) |
+| `--dry-run` | list what would be copied; nothing transferred or deleted |
+| `--jobs N` | files transferred in parallel (default 4) |
+| `--retries N` | extra attempts per file after a failure (default 2) |
+| `--no-size-check` | skip comparing each file's size at the destination |
+| `--progress-interval S` | seconds between progress summary lines (default 30, 0 = off) |
 
-Errors on one folder are logged and the run continues; a summary is printed at
-the end and the exit code is non-zero if anything failed. Full logs go to
-`logs/<download|upload>-<timestamp>.log`.
+Tracking a run:
+
+- live progress bars in the terminal (folder total + each file in flight)
+- an `OK` / `FAIL` log line per file, and a summary line per folder every
+  `--progress-interval` seconds (done/total, %, rate, ETA)
+- `logs/<download|upload>-<timestamp>.log`: everything except the bars
+- `logs/<download|upload>-<timestamp>-manifest.csv`: one row per file with
+  source, destination, expected/actual size, status, attempts, times and error
+
+Errors on one file or folder are logged and the run continues; a summary is
+printed at the end and the exit code is non-zero if anything failed.
