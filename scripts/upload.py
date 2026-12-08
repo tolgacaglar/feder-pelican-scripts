@@ -7,8 +7,6 @@ Needs BEARER_TOKEN with write access to the target namespace.
     .venv/bin/python scripts/upload.py [--only FOLDER ...] [--verify] [--dry-run]
 """
 
-from __future__ import annotations
-
 import sys
 
 from pelican_common import (DATA_DIR, base_parser, load_config, log, read_token,

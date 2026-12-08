@@ -7,8 +7,6 @@ Needs BEARER_TOKEN with read access to the source namespace.
     .venv/bin/python scripts/download.py [--only FOLDER ...] [--verify] [--dry-run]
 """
 
-from __future__ import annotations
-
 import shutil
 import sys
 

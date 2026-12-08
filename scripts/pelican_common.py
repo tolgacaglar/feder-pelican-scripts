@@ -5,8 +5,6 @@ read from BEARER_TOKEN (environment or the repo's .env) and handed to pelican
 through a private temporary token file, since `pelican -t` expects a file.
 """
 
-from __future__ import annotations
-
 import argparse
 import contextlib
 import hashlib

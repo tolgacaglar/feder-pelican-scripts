@@ -7,14 +7,13 @@
 # Keep this list ABOVE the [source]/[target] sections: in TOML, anything after a
 # section header belongs to that section.
 folders = [
-  # "folder_a",
-  # "folder_b",
+  "access_testing"
 ]
 
 [source]
-federation = "pelican://<source-federation-host>"
+federation = "pelican://osg-htc.org"
 namespace  = "/ndp/private/feder"
 
 [target]
-federation = "pelican://<target-federation-host>"
+federation = "pelican://osg-htc.org"
 namespace  = "/<target-namespace>"
