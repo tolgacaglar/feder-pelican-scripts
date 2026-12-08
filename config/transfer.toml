@@ -6,24 +6,31 @@
 # One entry per folder under the namespace (relative paths, no leading slash).
 # Keep this list ABOVE the [source]/[target] sections: in TOML, anything after a
 # section header belongs to that section.
+# folders = [
+#   "access_testing",
+#   "DiMES",
+#   "app_fpp",
+#   "bctf",
+#   "bnt_fire",
+#   "c-mod",
+#   "diii_d",
+#   "fc_fire",
+#   "fei_pisces",
+#   "flame",
+#   "forward",
+#   "fusion_material_life_cycle",
+#   "impact",
+#   "lm_armor",
+#   "miracl",
+#   "rebco",
+#   "swift_pfc",
+#   "tinex"
+# ]
+
 folders = [
   "DiMES",
-  "app_fpp",
-  "bctf",
-  "bnt_fire",
-  "c-mod",
-  "diii_d",
-  "fc_fire",
   "fei_pisces",
-  "flame",
-  "forward",
   "fusion_material_life_cycle",
-  "impact",
-  "lm_armor",
-  "miracl",
-  "rebco",
-  "swift_pfc",
-  "tinex"
 ]
 
 [source]
