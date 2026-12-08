@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# feder-scripts: local staging area and run logs
+data/
+logs/

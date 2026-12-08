@@ -1,0 +1,20 @@
+# Folders to copy from the source federation to the target federation.
+# Full paths are built as  <federation><namespace>/<folder>
+#   e.g. pelican://source-fed.example.org/ndp/private/feder/folder_a
+# The same folder names are used under the target namespace and under data/.
+
+# One entry per folder under the namespace (relative paths, no leading slash).
+# Keep this list ABOVE the [source]/[target] sections: in TOML, anything after a
+# section header belongs to that section.
+folders = [
+  # "folder_a",
+  # "folder_b",
+]
+
+[source]
+federation = "pelican://<source-federation-host>"
+namespace  = "/ndp/private/feder"
+
+[target]
+federation = "pelican://<target-federation-host>"
+namespace  = "/<target-namespace>"

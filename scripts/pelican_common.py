@@ -1,0 +1,245 @@
+"""Shared helpers for the OSDF copy scripts (download.py / upload.py).
+
+Transfers are done with the `pelican` command-line client. The bearer token is
+read from BEARER_TOKEN (environment or the repo's .env) and handed to pelican
+through a private temporary token file, since `pelican -t` expects a file.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG = REPO_ROOT / "config" / "transfer.toml"
+DATA_DIR = REPO_ROOT / "data"
+LOG_DIR = REPO_ROOT / "logs"
+
+log = logging.getLogger("osdf-copy")
+
+
+# --------------------------------------------------------------------------- config
+
+@dataclass(frozen=True)
+class Endpoint:
+    federation: str
+    namespace: str
+
+    def url(self, folder: str, rel: str = "") -> str:
+        parts = [self.namespace.strip("/"), folder.strip("/")]
+        if rel:
+            parts.append(rel.strip("/"))
+        return f"{self.federation}/" + "/".join(parts)
+
+
+@dataclass(frozen=True)
+class Config:
+    source: Endpoint
+    target: Endpoint
+    folders: list[str]
+
+
+def _endpoint(raw: dict, name: str) -> Endpoint:
+    fed = str(raw.get("federation", "")).strip().rstrip("/")
+    ns = str(raw.get("namespace", "")).strip()
+    if not fed or not ns or "<" in fed or "<" in ns:
+        sys.exit(f"config: [{name}] federation/namespace not filled in")
+    if "://" not in fed:
+        fed = "pelican://" + fed
+    return Endpoint(fed, "/" + ns.strip("/"))
+
+
+def load_config(path: Path, need: tuple[str, ...]) -> Config:
+    with open(path, "rb") as fh:
+        raw = tomllib.load(fh)
+    folders = [str(f).strip().strip("/") for f in raw.get("folders", [])]
+    folders = [f for f in folders if f]
+    if not folders:
+        sys.exit(f"config: no folders listed in {path}")
+    if any(".." in Path(f).parts for f in folders):
+        sys.exit("config: folder names must not contain '..'")
+    ends = {}
+    for name in ("source", "target"):
+        ends[name] = _endpoint(raw.get(name, {}), name) if name in need else Endpoint("", "")
+    return Config(ends["source"], ends["target"], folders)
+
+
+# --------------------------------------------------------------------------- token
+
+def read_token() -> str:
+    token = os.environ.get("BEARER_TOKEN", "").strip()
+    env_file = REPO_ROOT / ".env"
+    if not token and env_file.exists():
+        for line in env_file.read_text().splitlines():
+            line = line.strip()
+            if line.startswith("export "):
+                line = line[len("export "):]
+            key, sep, val = line.partition("=")
+            if sep and key.strip() == "BEARER_TOKEN":
+                token = val.strip().strip("'\"")
+    token = token.removeprefix("Bearer ").strip()
+    if not token:
+        sys.exit("BEARER_TOKEN not set (put it in .env or the environment)")
+    return token
+
+
+@contextlib.contextmanager
+def token_file(token: str):
+    """Write the token to a 0600 temp file for `pelican -t`, delete it afterwards."""
+    fd, path = tempfile.mkstemp(prefix="pelican-token-")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(token + "\n")
+        yield path
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+
+
+# --------------------------------------------------------------------------- pelican
+
+def pelican_bin() -> str:
+    exe = shutil.which("pelican")
+    if not exe:
+        sys.exit("`pelican` CLI not found on PATH")
+    return exe
+
+
+def run_pelican(args: list[str]) -> bool:
+    """Run a pelican command, streaming its output into the log. True on success."""
+    cmd = [pelican_bin(), *args]
+    log.info("$ %s", " ".join(cmd))
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        line = line.rstrip()
+        if line:
+            log.info("  pelican: %s", line)
+    rc = proc.wait()
+    if rc != 0:
+        log.error("pelican exited with code %d", rc)
+    return rc == 0
+
+
+def remote_stat(url: str, tokfile: str, checksum: bool) -> dict:
+    args = [pelican_bin(), "object", "stat", "--json", "-t", tokfile]
+    if checksum:
+        args += ["--checksums", "md5"]
+    res = subprocess.run([*args, url], capture_output=True, text=True)
+    if res.returncode != 0:
+        msg = (res.stderr or res.stdout).strip().splitlines()
+        raise RuntimeError(msg[-1] if msg else f"exit code {res.returncode}")
+    # The JSON object is the last non-empty line; log lines may precede it.
+    lines = [l for l in res.stdout.splitlines() if l.strip().startswith("{")]
+    if not lines:
+        raise RuntimeError(f"unexpected stat output: {res.stdout.strip()!r}")
+    return json.loads(lines[-1])
+
+
+def local_md5(path: Path) -> str:
+    with open(path, "rb") as fh:
+        return hashlib.file_digest(fh, "md5").hexdigest()
+
+
+def verify_folder(local_dir: Path, remote: Endpoint, folder: str, tokfile: str,
+                  checksum: bool, workers: int) -> list[str]:
+    """Compare every local file under local_dir with its remote counterpart.
+
+    Always compares sizes; with checksum=True also compares md5.
+    Returns a list of human-readable problems (empty means all good).
+    """
+    files = sorted(p for p in local_dir.rglob("*") if p.is_file())
+    if not files:
+        return [f"{folder}: no local files found under {local_dir}"]
+
+    def check(p: Path) -> str | None:
+        rel = p.relative_to(local_dir).as_posix()
+        url = remote.url(folder, rel)
+        try:
+            info = remote_stat(url, tokfile, checksum)
+        except Exception as exc:  # noqa: BLE001 - report and keep going
+            return f"{folder}/{rel}: stat failed: {exc}"
+        size = p.stat().st_size
+        if info.get("Size") != size:
+            return f"{folder}/{rel}: size mismatch local={size} remote={info.get('Size')}"
+        if checksum:
+            remote_md5 = (info.get("checksums") or {}).get("md5")
+            if not remote_md5:
+                return f"{folder}/{rel}: remote did not return an md5 checksum"
+            if remote_md5 != local_md5(p):
+                return f"{folder}/{rel}: md5 mismatch"
+        return None
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        problems = [r for r in pool.map(check, files) if r]
+    log.info("%s: verified %d file(s) (%s), %d problem(s)",
+             folder, len(files), "size+md5" if checksum else "size", len(problems))
+    return problems
+
+
+# --------------------------------------------------------------------------- cli / logging
+
+def base_parser(description: str) -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description=description)
+    ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG,
+                    help=f"config file (default: {DEFAULT_CONFIG.relative_to(REPO_ROOT)})")
+    ap.add_argument("--only", nargs="+", metavar="FOLDER",
+                    help="process only these folders from the config")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="pass --dry-run to pelican; nothing is transferred or deleted")
+    ap.add_argument("--verify", action="store_true",
+                    help="also compare md5 checksums (slower; origins must support it)")
+    ap.add_argument("--no-size-check", action="store_true",
+                    help="skip the post-transfer size comparison")
+    ap.add_argument("--workers", type=int, default=8,
+                    help="parallel stat calls during verification (default: 8)")
+    return ap
+
+
+def select_folders(cfg: Config, only: list[str] | None) -> list[str]:
+    if not only:
+        return cfg.folders
+    wanted = [o.strip("/") for o in only]
+    unknown = [w for w in wanted if w not in cfg.folders]
+    if unknown:
+        sys.exit(f"--only: not in config: {', '.join(unknown)}")
+    return wanted
+
+
+def setup_logging(name: str) -> Path:
+    LOG_DIR.mkdir(exist_ok=True)
+    logfile = LOG_DIR / f"{name}-{datetime.now():%Y%m%d-%H%M%S}.log"
+    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S")
+    fh = logging.FileHandler(logfile)
+    sh = logging.StreamHandler()
+    for h in (fh, sh):
+        h.setFormatter(fmt)
+        log.addHandler(h)
+    log.setLevel(logging.INFO)
+    return logfile
+
+
+def summarize(results: dict[str, list[str]], logfile: Path) -> int:
+    failed = {f: p for f, p in results.items() if p}
+    log.info("=" * 60)
+    log.info("Done: %d folder(s) ok, %d with problems", len(results) - len(failed), len(failed))
+    for folder, problems in failed.items():
+        log.error("[%s]", folder)
+        for p in problems:
+            log.error("    %s", p)
+    log.info("Log: %s", logfile)
+    return 1 if failed else 0

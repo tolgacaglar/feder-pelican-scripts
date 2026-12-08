@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Step 2: upload every configured folder from data/ to the TARGET federation.
+
+data/<folder> is uploaded to <target federation><target namespace>/<folder>.
+Needs BEARER_TOKEN with write access to the target namespace.
+
+    .venv/bin/python scripts/upload.py [--only FOLDER ...] [--verify] [--dry-run]
+"""
+
+from __future__ import annotations
+
+import sys
+
+from pelican_common import (DATA_DIR, base_parser, load_config, log, read_token,
+                            run_pelican, select_folders, setup_logging, summarize,
+                            token_file, verify_folder)
+
+
+def main() -> int:
+    args = base_parser(__doc__.splitlines()[0]).parse_args()
+    cfg = load_config(args.config, need=("target",))
+    folders = select_folders(cfg, args.only)
+    token = read_token()
+    logfile = setup_logging("upload")
+    log.info("Uploading %d folder(s) from %s to %s%s",
+             len(folders), DATA_DIR, cfg.target.federation, cfg.target.namespace)
+
+    results: dict[str, list[str]] = {}
+    with token_file(token) as tok:
+        for i, folder in enumerate(folders, 1):
+            src = DATA_DIR / folder
+            dest = cfg.target.url(folder)
+            log.info("-" * 60)
+            log.info("[%d/%d] %s -> %s", i, len(folders), src, dest)
+            try:
+                if not src.is_dir():
+                    results[folder] = [f"{folder}: {src} does not exist (run download.py first)"]
+                    log.error(results[folder][0])
+                    continue
+
+                cmd = ["object", "put", "-r", "-t", tok]
+                if args.verify:
+                    # Target reports a checksum of what it received; pelican compares it.
+                    cmd += ["--require-checksum", "--checksum-algorithm", "md5"]
+                if args.dry_run:
+                    cmd.append("--dry-run")
+                if not run_pelican([*cmd, str(src), dest]):
+                    results[folder] = [f"{folder}: pelican put failed (see log)"]
+                    continue
+                if args.dry_run or (args.no_size_check and not args.verify):
+                    results[folder] = []
+                    continue
+                results[folder] = verify_folder(src, cfg.target, folder, tok,
+                                                args.verify, args.workers)
+            except Exception as exc:  # noqa: BLE001 - log and move on to the next folder
+                log.exception("%s: unexpected error", folder)
+                results[folder] = [f"{folder}: {exc}"]
+
+    return summarize(results, logfile)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
