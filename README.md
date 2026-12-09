@@ -17,7 +17,7 @@ pelicanfs 1.5.0 can't list folders with 1.x.)
    the same folder layout under its own namespace.
 2. Download, in two steps:
    ```
-   uv run scripts/download.py [--only FOLDER ...]   # plan: writes generated/download-<time>.sh
+   uv run scripts/download.py [--only FOLDER ...] [--progress]   # plan: writes generated/download-<time>.sh
    bash generated/download-<time>.sh                # download, one `fetch` (curl) per file
    ```
    `download.py` checks that every configured folder exists in the source (it
@@ -34,9 +34,11 @@ pelicanfs 1.5.0 can't list folders with 1.x.)
    paths keep the real names. `fetch` downloads to `<path>.part` with
    `curl -f --retry 4` (never saves an error page; retries timeouts and 5xx with
    backoff, not 404), checks the size against the listing, then renames it into
-   place. It sends no token, so it only works for public namespaces. A failed
-   file doesn't stop the script; failed sources are written to
-   `logs/download-<time>-run-<time>-failed.txt`.
+   place. Each file prints `[i/N] <path>`; with `--progress` curl also draws a
+   progress bar per file (the script's `CURL_OUTPUT=(-#)` line; `(-sS)` is
+   silent). A failed file doesn't stop the script; failed sources are written to
+   `logs/download-<time>-run-<time>-failed.txt`. Private namespaces need a
+   token: see *Tokens* below.
 3. Verify the download:
    ```
    uv run scripts/verify.py [--script generated/download-<time>.sh] [--only FOLDER ...] [--checksums]
@@ -62,10 +64,30 @@ pelicanfs 1.5.0 can't list folders with 1.x.)
    `generated/upload-<time>-missing.txt`.
    Failed uploads are written to `logs/upload-<time>-run-<time>-failed.txt`.
 
-Tokens: the Python scripts never handle tokens. Listing goes through pelicanfs,
-which gets one via `pelican token fetch` if needed (tokens are hidden from its
-output); download scripts use no token (public namespaces only); upload scripts
-call `pelican`, which handles its own login.
+### Tokens
+
+The planner asks the director whether the source namespace requires a token
+(`require-token` in its answer): `/ndp/public` doesn't, `/ndp/private` does.
+
+- **Public:** no token is used anywhere.
+- **Private:** put the token in `.env` (git-ignored; keep it `chmod 600`):
+  ```
+  BEARER_TOKEN=eyJ...
+  ```
+  It needs read scope for the folders, e.g. `storage.read:/feder`.
+  `download.py` lists with it and logs its expiry (it never logs the token).
+  The generated script has a `# Token: required` header and:
+  - checks the token against the origin before the first file and stops on
+    401/403 (missing, expired or wrong scope);
+  - reloads `BEARER_TOKEN` from `.env` before every file, so you can paste a
+    fresh token there while it runs;
+  - sends it from a private temp file (`curl -H @file`, removed on exit), so the
+    token is never in the script, the command line or the output;
+  - stops (exit 3) after 3 auth failures in a row; refresh the token, then run
+    `verify.py` to get a retry script for what's left.
+
+  `verify.py --checksums` sends the same token; retry scripts keep the header.
+- **Uploads** call `pelican object put`, which handles its own login.
 
 Generated files (`generated/` and `logs/` are git-ignored):
 

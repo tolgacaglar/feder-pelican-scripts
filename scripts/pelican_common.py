@@ -9,10 +9,12 @@ Listing the source uses pelicanfs, because `pelican object ls -r` (26.0.2) fails
 on folders whose names contain spaces or '%'.
 """
 
+import base64
 import csv
 import io
 import json
 import logging
+import os
 import re
 import shlex
 import sys
@@ -102,9 +104,39 @@ def select_folders(available: list[str], only: list[str] | None, where: str = "c
 
 # --------------------------------------------------------------------------- listing (pelicanfs)
 
-def make_fs(endpoint: Endpoint) -> PelicanFileSystem:
-    """pelicanfs filesystem; it finds a token itself (via `pelican token fetch`)."""
+def make_fs(endpoint: Endpoint, token: str | None = None) -> PelicanFileSystem:
+    """pelicanfs filesystem. With `token` it sends that bearer token; without, it
+    finds one itself if a namespace needs it (via `pelican token fetch`)."""
+    if token:
+        return PelicanFileSystem(endpoint.federation, headers={"Authorization": f"Bearer {token}"})
     return PelicanFileSystem(endpoint.federation)
+
+
+# --------------------------------------------------------------------------- token (.env)
+
+ENV_FILE = REPO_ROOT / ".env"
+TOKEN_VAR = "BEARER_TOKEN"
+
+
+def load_token() -> str | None:
+    """The bearer token: TOKEN_VAR from .env, else from the environment. Never log it."""
+    token = ""
+    if ENV_FILE.is_file():
+        for line in ENV_FILE.read_text().splitlines():
+            m = re.match(rf"\s*(?:export\s+)?{TOKEN_VAR}\s*=\s*(.*)", line)
+            if m:
+                token = m.group(1).strip().strip("'\"").strip()
+    return token or os.environ.get(TOKEN_VAR, "").strip() or None
+
+
+def token_expiry(token: str) -> datetime | None:
+    """The `exp` claim of a JWT as local time, or None if it can't be read."""
+    try:
+        payload = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        return datetime.fromtimestamp(int(claims["exp"]))
+    except (IndexError, ValueError, KeyError, TypeError):
+        return None
 
 
 def remote_files(fs: PelicanFileSystem, path: str) -> dict[str, int]:
@@ -209,11 +241,19 @@ def director_url(endpoint: Endpoint) -> str:
     return json.loads(body)["director_endpoint"].rstrip("/")
 
 
-def origin_url(director: str, raw_path: str, attempts: int = 3) -> str:
-    """HTTPS URL at which the origin serves `raw_path` (an unencoded namespace path).
+@dataclass(frozen=True)
+class Origin:
+    url: str             # HTTPS URL of the object at its origin
+    require_token: bool  # the namespace needs a bearer token to read
+
+
+def origin_url(director: str, raw_path: str, attempts: int = 3) -> Origin:
+    """Where the origin serves `raw_path` (an unencoded namespace path).
 
     Asks the director's origin endpoint and returns its redirect target without
-    following it. Retries transient failures; raises RuntimeError otherwise.
+    following it, plus whether the namespace requires a token (from the
+    X-Pelican-Namespace header). The director needs no token for this.
+    Retries transient failures; raises RuntimeError otherwise.
     """
     url = f"{director}/api/v1.0/director/origin{encode_path(raw_path)}"
     last = ""
@@ -222,9 +262,11 @@ def origin_url(director: str, raw_path: str, attempts: int = 3) -> str:
             status, headers, _ = _http(urllib.request.Request(url))
         except OSError as exc:
             status, headers, last = 0, {}, f"{type(exc).__name__}: {exc}"
-        location = {k.lower(): v for k, v in headers.items()}.get("location", "")
+        lower = {k.lower(): v for k, v in headers.items()}
+        location = lower.get("location", "")
         if status in (302, 307) and location.startswith("https://"):
-            return location
+            ns = lower.get("x-pelican-namespace", "")
+            return Origin(location, "require-token=true" in ns.replace(" ", "").lower())
         if status:
             last = f"HTTP {status}"
         if status and status < 500:
@@ -233,9 +275,11 @@ def origin_url(director: str, raw_path: str, attempts: int = 3) -> str:
     raise RuntimeError(f"director has no origin for {raw_path} ({last})")
 
 
-def origin_md5(url: str) -> str | None:
+def origin_md5(url: str, token: str | None = None) -> str | None:
     """The origin's MD5 of an object, base64 as in its `Digest: md5=...` header, or None."""
     req = urllib.request.Request(url, method="HEAD", headers={"Want-Digest": "md5"})
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
     try:
         status, headers, _ = _http(req, timeout=300)  # the origin may hash a big file first
     except OSError:
@@ -267,15 +311,30 @@ _SECTION = re.compile(r"^# --- (.+): \d+ file\(s\), ")
 _FETCH_FUNCTION = r'''
 # fetch <url> <local path> <expected size>: download with curl into <path>.part,
 # check the size, then rename into place. curl -f never saves an error page;
-# --retry retries timeouts and HTTP 408/429/5xx with backoff (not 404).
+# --retry retries timeouts and HTTP 408/429/5xx with backoff (not 401/403/404).
+# With TOKEN=1 the token is reloaded from .env before every file and sent from
+# a private temp file (-H @file); 3 auth failures in a row stop the script.
 fetch() {
-  local url=$1 dst=$2 size=$3 got
+  local url=$1 dst=$2 size=$3 got code auth=()
   i=$((i + 1))
   echo "[$i/$N] $dst"
   mkdir -p "$(dirname "$dst")" || return 1
-  if ! curl -fsS --retry 4 --retry-connrefused --connect-timeout 30 -o "$dst.part" "$url"; then
-    rm -f "$dst.part"; return 1
+  if [ "$TOKEN" = 1 ]; then load_token || exit 3; auth=(-H "@$AUTH_HEADER"); fi
+  if ! code=$(curl -f "${CURL_OUTPUT[@]}" --retry 4 --retry-connrefused --connect-timeout 30 \
+      ${auth[@]+"${auth[@]}"} -w '%{http_code}' -o "$dst.part" "$url"); then
+    rm -f "$dst.part"
+    if [ "$TOKEN" = 1 ] && { [ "$code" = 401 ] || [ "$code" = 403 ]; }; then
+      AUTH_FAILS=$((AUTH_FAILS + 1))
+      if [ "$AUTH_FAILS" -ge 3 ]; then
+        echo "Stopping: $AUTH_FAILS auth failures in a row (HTTP $code). The token may have" >&2
+        echo "expired (expiry: $(token_expiry)). Put a fresh $TOKEN_VAR in .env, then run" >&2
+        echo "scripts/verify.py to get a retry script for the remaining files." >&2
+        exit 3
+      fi
+    fi
+    return 1
   fi
+  AUTH_FAILS=0
   got=$(wc -c < "$dst.part" | tr -d ' ')
   if [ "$got" != "$size" ]; then
     echo "size mismatch: got $got bytes, expected $size" >&2
@@ -285,12 +344,54 @@ fetch() {
 }
 '''
 
+# Token handling for scripts that need one. The token is read from .env (or the
+# environment) and written only to a mktemp file (mode 600, removed on exit) that
+# curl reads as a header: it never appears in the script, argv or the output.
+_TOKEN_FUNCTIONS = r'''
+TOKEN_VAR=BEARER_TOKEN
+AUTH_HEADER=$(mktemp "${TMPDIR:-/tmp}/osdf-auth.XXXXXX") || exit 1
+trap 'rm -f "$AUTH_HEADER"' EXIT
+load_token() {
+  local tok=""
+  if [ -f .env ]; then
+    tok=$(sed -n -E "s/^[[:space:]]*(export[[:space:]]+)?$TOKEN_VAR[[:space:]]*=[[:space:]]*//p" .env \
+      | tail -n 1 | tr -d "\"' \r")
+  fi
+  [ -n "$tok" ] || tok=${BEARER_TOKEN:-}
+  if [ -z "$tok" ]; then echo "No token: set $TOKEN_VAR in .env" >&2; return 1; fi
+  printf 'Authorization: Bearer %s\n' "$tok" > "$AUTH_HEADER"
+}
+token_expiry() {  # the token's exp claim as local time; never prints the token
+  sed -n 's/^Authorization: Bearer //p' "$AUTH_HEADER" | python3 -c 'import sys, json, base64, datetime
+p = sys.stdin.read().strip().split(".")[1]; p += "=" * (-len(p) % 4)
+print(datetime.datetime.fromtimestamp(json.loads(base64.urlsafe_b64decode(p))["exp"]).strftime("%Y-%m-%d %H:%M"))' \
+    2>/dev/null || echo unknown
+}
+'''
+
+# Run once before the first file: stop early if the token is missing or rejected.
+_TOKEN_PREFLIGHT = r'''
+load_token || exit 1
+echo "Token expires: $(token_expiry)"
+code=$(curl -sS -o /dev/null -I -H "@$AUTH_HEADER" -w '%{http_code}' "$FIRST_URL")
+case "$code" in
+  200) echo "Token accepted by the origin." ;;
+  401|403) echo "Token rejected by the origin (HTTP $code): check $TOKEN_VAR in .env (expiry, scope)." >&2
+           exit 1 ;;
+  *) echo "Token check returned HTTP $code; continuing." >&2 ;;
+esac
+'''
+
 
 def write_transfer_script(path: Path, command: str, header: list[str], plan: Plan,
-                          generator: str) -> None:
+                          generator: str, token: bool = False, progress: bool = False) -> None:
     """Write a bash script with one `<command> '<src>' '<dst>'` line per file.
 
-    `command` is FETCH, PELICAN_GET or PELICAN_PUT. Sections start with a
+    `command` is FETCH, PELICAN_GET or PELICAN_PUT. With `progress` (FETCH only)
+    curl draws a progress bar per file instead of running silently: the script's
+    CURL_OUTPUT line, which you can also edit by hand. With `token` (FETCH only) the
+    script sends BEARER_TOKEN from .env and checks it before the first file; the
+    header then has a `# Token:` line. Sections start with a
     `# --- <folder>: N file(s), size` comment (read back by read_transfer_script).
     A failed file doesn't stop the run; its source is appended to
     logs/<script name>-run-<time>-failed.txt. Also writes <script>-files.csv
@@ -303,6 +404,7 @@ def write_transfer_script(path: Path, command: str, header: list[str], plan: Pla
         "#!/usr/bin/env bash",
         f"# Generated by scripts/{generator} at {datetime.now().isoformat(timespec='seconds')}",
         *[f"# {h}" for h in header],
+        *([f"# Token:   required ({TOKEN_VAR} from .env, read before every file)"] if token else []),
         f"# Folders: {', '.join(folder for folder, _ in plan)}",
         f"# Files:   {n} ({human_bytes(total)})",
         "#",
@@ -318,7 +420,17 @@ def write_transfer_script(path: Path, command: str, header: list[str], plan: Pla
         "failed() { echo \"FAILED: $1\" >&2; printf '%s\\n' \"$1\" >> \"$FAILED_LIST\"; }",
     ]
     if command == FETCH:
-        lines += [f"N={n}; i=0", *_FETCH_FUNCTION.strip("\n").splitlines()]
+        lines += [
+            f"N={n}; i=0", f"TOKEN={int(token)}; AUTH_FAILS=0",
+            "# curl output per file: (-#) progress bar, (-sS) silent except errors.",
+            f"CURL_OUTPUT=({'-#' if progress else '-sS'})",
+            *_FETCH_FUNCTION.strip("\n").splitlines(),
+        ]
+        first = next((src for _, files in plan for src, _, _ in files), None)
+        if token:
+            lines += _TOKEN_FUNCTIONS.strip("\n").splitlines()
+            if first:
+                lines += ["", f"FIRST_URL={q(first)}", *_TOKEN_PREFLIGHT.strip("\n").splitlines()]
     lines.append("")
     for folder, files in plan:
         size = sum(s for _, _, s in files)

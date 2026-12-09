@@ -27,15 +27,19 @@ from datetime import datetime
 from pathlib import Path
 
 from pelican_common import (
+    DOWNLOAD_COMMANDS,
     FETCH,
     GENERATED_DIR,
     PELICAN_GET,
     REPO_ROOT,
+    TOKEN_VAR,
     Plan,
     human_bytes,
+    load_token,
     log,
     origin_md5,
     read_files_csv,
+    read_transfer_script,
     select_folders,
     setup_logging,
     write_transfer_script,
@@ -85,11 +89,11 @@ def local_md5(path: Path) -> str:
     return base64.b64encode(h.digest()).decode()
 
 
-def check_md5(src: str, local: Path) -> str:
+def check_md5(src: str, local: Path, token: str | None) -> str:
     """Problem string, or "" if the checksums match."""
     if not src.startswith("https://"):
         return "no checksum (not an https source)"
-    remote = origin_md5(src)
+    remote = origin_md5(src, token)
     if remote is None:
         return "no checksum from origin"
     return "" if local_md5(local) == remote else "checksum mismatch"
@@ -106,6 +110,13 @@ def main() -> int:
              else files_csv)
 
     plan = read_files_csv(files_csv)
+    # Plans of private namespaces have a "# Token: required" header line.
+    needs_token = read_transfer_script(script, DOWNLOAD_COMMANDS)[0].get("Token", "").startswith("required")
+    token = None
+    if needs_token and args.checksums:
+        token = load_token()
+        if not token:
+            sys.exit(f"--checksums: this plan needs a token; set {TOKEN_VAR} in .env")
     folders = select_folders([f for f, _ in plan], args.only, where="the download script")
     problems: list[list] = []
     retry: Plan = []
@@ -124,7 +135,7 @@ def main() -> int:
                 sized.append((src, local, expected))
         if args.checksums and sized:
             with ThreadPoolExecutor(4) as pool:
-                results = list(pool.map(lambda t: check_md5(t[0], REPO_ROOT / t[1]), sized))
+                results = list(pool.map(lambda t: check_md5(t[0], REPO_ROOT / t[1], token), sized))
             for (src, local, expected), problem in zip(sized, results):
                 if problem:
                     bad.append((src, local, expected))
@@ -162,7 +173,8 @@ def main() -> int:
         else PELICAN_GET
     write_transfer_script(retry_script, command, [
         f"Retry of: {script.name} ({len(problems)} file(s) that failed verify.py)",
-    ], retry, "verify.py")
+    ], retry, "verify.py", token=needs_token and command == FETCH,
+        progress="CURL_OUTPUT=(-#)" in script.read_text())  # keep the original's choice
     log.info("Problems: %s", report.relative_to(REPO_ROOT))
     log.info("Retry:    bash %s  (%s)", retry_script.relative_to(REPO_ROOT),
              human_bytes(sum(s for _, b in retry for _, _, s in b)))
