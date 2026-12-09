@@ -143,9 +143,24 @@ def local_files(path: Path) -> dict[str, int]:
 
 
 def remote_subfolders(fs: PelicanFileSystem, path: str) -> set[str]:
-    """Names of the sub-collections directly under a remote collection."""
+    """Names of the sub-collections directly under a remote collection (pelicanfs)."""
     return {PurePosixPath(e["name"].rstrip("/")).name
             for e in fs.ls(path, detail=True) if e.get("type") == "directory"}
+
+
+# --------------------------------------------------------------------------- pelican CLI
+
+def cli_url(endpoint: Endpoint, folder: str = "", rel: str = "") -> str:
+    """pelican:// URL for `pelican object get`.
+
+    The CLI parses its argument as a URL, so characters with URL meaning are
+    escaped: '%' -> %25 (a raw '%' is an "invalid URL escape"), '#' -> %23 and
+    '?' -> %3F. Spaces stay as real spaces, which the CLI accepts.
+    """
+    path = endpoint.path(folder, rel)
+    for ch, enc in (("%", "%25"), ("#", "%23"), ("?", "%3F")):
+        path = path.replace(ch, enc)
+    return endpoint.federation + path
 
 
 def check_folders_exist(fs: PelicanFileSystem, endpoint: Endpoint, folders: list[str]) -> None:
@@ -473,7 +488,8 @@ class _TqdmHandler(logging.StreamHandler):
             self.handleError(record)
 
 
-def setup_logging(name: str) -> tuple[Path, Manifest]:
+def setup_logging(name: str, manifest: bool = True) -> tuple[Path, Manifest | None]:
+    """Log to the terminal and logs/<name>-<timestamp>.log; optionally open a manifest CSV."""
     if not isinstance(sys.stdout, _RedactingStdout):
         sys.stdout = _RedactingStdout(sys.stdout)
     LOG_DIR.mkdir(exist_ok=True)
@@ -494,7 +510,7 @@ def setup_logging(name: str) -> tuple[Path, Manifest]:
         lg.addHandler(fh)
         lg.addHandler(sh)
         lg.propagate = False
-    return logfile, Manifest(LOG_DIR / f"{name}-{stamp}-manifest.csv")
+    return logfile, (Manifest(LOG_DIR / f"{name}-{stamp}-manifest.csv") if manifest else None)
 
 
 # --------------------------------------------------------------------------- cli / summary

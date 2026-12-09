@@ -13,13 +13,20 @@ pelicanfs 1.5.0 can't list folders with 1.x.)
 1. Fill in `config/transfer.toml`: source/target federation + namespace, and the
    folder list. Paths become `<federation><namespace>/<folder>`; the target uses
    the same folder layout under its own namespace.
-2. Download. Every folder in the config is first checked to exist in the source;
-   if any is missing, nothing is downloaded. Each folder is then re-downloaded
-   from scratch into `data/<namespace>/<folder>`, mirroring the source path
-   (e.g. `/ndp/private/feder/DiMES` -> `data/ndp/private/feder/DiMES`):
+2. Download, in two steps:
    ```
-   uv run scripts/download.py [--use-token]
+   uv run scripts/download.py [--only FOLDER ...]   # plan: writes generated/download-<time>.sh
+   bash generated/download-<time>.sh                # download, one `pelican object get` per file
    ```
+   `download.py` checks that every configured folder exists in the source (it
+   stops if any is missing), lists every file with pelicanfs, and writes a bash
+   script with one `pelican object get '<source>' '<target>'` line per file, plus
+   `generated/download-<time>-files.csv` (source, target, size). Targets mirror
+   the source path: `/ndp/public/feder/bctf/...` -> `data/ndp/public/feder/bctf/...`.
+   The generated script needs the `pelican` CLI on `PATH` and handles no tokens
+   itself (pelican does). A failed file doesn't stop it; failed sources are
+   written to `logs/download-run-<time>-failed.txt`. In source URLs `%`, `#` and
+   `?` are written as `%25`, `%23`, `%3F` (the CLI rejects a raw `%`).
 3. Upload `data/<source namespace>/<folder>` to `<target namespace>/<folder>` (writing usually
    needs a token):
    ```

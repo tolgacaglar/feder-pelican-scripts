@@ -32,6 +32,7 @@ def main() -> int:
     folders = select_folders(cfg, args.only)
     token = read_token() if args.use_token else None
     logfile, manifest = setup_logging("upload")
+    assert manifest is not None
     log.info("Uploading %d folder(s) from %s to %s",
              len(folders), cfg.source.local_dir(), cfg.target.url())
     log.info("Authentication: %s", "BEARER_TOKEN" if token
