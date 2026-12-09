@@ -69,6 +69,40 @@ origin.
 **Follow-up.** Report the cache-to-origin bug for `%` names to the OSDF/Pelican
 operators, with the error messages above.
 
+**Other special characters: a round-trip test.** The FEDER data only has `%`
+and spaces, but other characters that mean something in a URL could cause
+similar trouble. I made four test files, uploaded them with
+`pelican object put -r`, listed them with `pelican object ls`, and downloaded
+them again with `pelican object get -r`:
+
+| File uploaded | After `put -r` (from `ls`) | After `get -r` |
+| --- | --- | --- |
+| `100%AB.csv` (`%` followed by two hex digits) | listed as `100%AB.csv` | not downloaded |
+| `50%25.txt` (name literally contains `%25`) | **not written**, though `put -r` reported no error | — |
+| `run#3.csv` (`#`) | listed as `run%233.csv` | not downloaded |
+| `final?.txt` (`?`) | listed as **`final`**: the name was cut at `?` | downloaded as `final` |
+
+`get -r` failed after downloading only `final`.
+
+What this shows:
+
+- **Upload can lose or rename files without an error.** `put -r` succeeded
+  while one file was never written and another was stored under a shorter
+  name. A successful upload therefore has to be checked against the local file
+  list afterwards.
+- **`?` is treated as the start of a query string**, so everything after it is
+  dropped from the name.
+- **`#` comes back as `%23`.** `pelican object ls` returns names URL-encoded
+  (see section 3), so from the listing alone I can't tell whether the object
+  is stored as `run#3.csv` or literally as `run%233.csv`.
+- **A recursive download stops at the first bad name**, so one problem file
+  blocks every file after it.
+
+None of these characters occur in the FEDER data, but they need checking
+before any other dataset is copied this way. The download pipeline avoids the
+problem because it encodes each name once and fetches files one at a time from
+the origin, rather than using `get -r`.
+
 ## 3. Challenge: unreliable listing and transfer tools
 
 **Recursive listing with the CLI.** `pelican object ls -r` returns 404 on
@@ -255,9 +289,12 @@ target origin, has its own problems to work through. These include:
 - The target namespace isn't set yet.
 - The upload needs its own token, with write scope, which is likely from a
   different issuer than the source's read token.
-- Names containing `%` may hit the same client or server bug on upload. The
-  direct-to-origin workaround used for downloads isn't automatically available
-  for writes.
+- Special characters break uploads. In the round-trip test (section 2),
+  `pelican object put -r` reported success but didn't write `50%25.txt`, and
+  stored `final?.txt` as `final`. The 384 `%` files in `bctf` are therefore at
+  risk on upload, and the direct-to-origin workaround used for downloads isn't
+  automatically available for writes. Every upload must be checked against
+  the local file list afterwards.
 - Folders on the target may need to exist before files can be written into
   them.
 

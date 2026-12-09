@@ -226,3 +226,6 @@ __marimo__/
 data/
 logs/
 generated/
+
+failed_filenames/
+failed_2/
