@@ -1,42 +1,40 @@
 """Shared helpers for the OSDF copy scripts (download.py / upload.py).
 
-Transfers use pelicanfs (an fsspec filesystem for Pelican federations), one file
-at a time per worker, so every file is tracked individually:
+Both scripts only *plan* a transfer: they write a bash script under generated/
+with one line per file, which you run yourself. Downloads use
+`fetch '<origin https url>' '<local path>' <size>` (curl straight from the
+origin the director names); uploads use `pelican object put '<local>' '<target>'`.
 
-  * live tqdm progress bars (overall per folder + one per file in flight)
-  * a log line per finished file, plus a periodic summary line per folder
-  * a CSV manifest per run (logs/<script>-<timestamp>-manifest.csv)
-
-Authentication: with --use-token the BEARER_TOKEN from .env / the environment is
-sent as an Authorization header. Without it pelicanfs discovers a token itself,
-which may end in an interactive browser (OIDC device) login.
+Listing the source uses pelicanfs, because `pelican object ls -r` (26.0.2) fails
+on folders whose names contain spaces or '%'.
 """
 
-import argparse
+import base64
 import csv
 import io
+import json
 import logging
 import os
 import re
-import shutil
+import shlex
 import sys
 import threading
 import time
 import tomllib
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
+from urllib.parse import quote, urlparse
 
-from fsspec.callbacks import Callback
 from pelicanfs.core import PelicanFileSystem
-from tqdm import tqdm
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = REPO_ROOT / "config" / "transfer.toml"
 DATA_DIR = REPO_ROOT / "data"
 LOG_DIR = REPO_ROOT / "logs"
+GENERATED_DIR = REPO_ROOT / "generated"
 
 log = logging.getLogger("osdf-copy")
 
@@ -49,7 +47,7 @@ class Endpoint:
     namespace: str   # e.g. /ndp/private/feder
 
     def path(self, folder: str = "", rel: str = "") -> str:
-        """Namespace path, as pelicanfs takes it: /<namespace>/<folder>/<rel>."""
+        """Namespace path: /<namespace>/<folder>/<rel>."""
         parts = [self.namespace.strip("/"), folder.strip("/"), rel.strip("/")]
         return "/" + "/".join(p for p in parts if p)
 
@@ -58,7 +56,7 @@ class Endpoint:
         return DATA_DIR.joinpath(*PurePosixPath(self.path(folder)).parts[1:])
 
     def url(self, folder: str = "", rel: str = "") -> str:
-        """Full pelican:// URL, for messages."""
+        """Full pelican:// URL, for messages (not escaped)."""
         return self.federation + self.path(folder, rel)
 
 
@@ -94,31 +92,52 @@ def load_config(path: Path, need: tuple[str, ...]) -> Config:
     return Config(ends["source"], ends["target"], folders)
 
 
-# --------------------------------------------------------------------------- token / fs
-
-def read_token() -> str:
-    token = os.environ.get("BEARER_TOKEN", "").strip()
-    env_file = REPO_ROOT / ".env"
-    if not token and env_file.exists():
-        for line in env_file.read_text().splitlines():
-            line = line.strip()
-            if line.startswith("export "):
-                line = line[len("export "):]
-            key, sep, val = line.partition("=")
-            if sep and key.strip() == "BEARER_TOKEN":
-                token = val.strip().strip("'\"")
-    token = token.removeprefix("Bearer ").strip()
-    if not token:
-        sys.exit("--use-token given but BEARER_TOKEN is not set (put it in .env or the environment)")
-    return token
+def select_folders(available: list[str], only: list[str] | None, where: str = "config") -> list[str]:
+    if not only:
+        return available
+    wanted = [o.strip("/") for o in only]
+    unknown = [w for w in wanted if w not in available]
+    if unknown:
+        sys.exit(f"--only: not in {where}: {', '.join(unknown)}")
+    return wanted
 
 
-def make_fs(endpoint: Endpoint, token: str | None) -> PelicanFileSystem:
-    kwargs = {"headers": {"Authorization": f"Bearer {token}"}} if token else {}
-    return PelicanFileSystem(endpoint.federation, **kwargs)
+# --------------------------------------------------------------------------- listing (pelicanfs)
+
+def make_fs(endpoint: Endpoint, token: str | None = None) -> PelicanFileSystem:
+    """pelicanfs filesystem. With `token` it sends that bearer token; without, it
+    finds one itself if a namespace needs it (via `pelican token fetch`)."""
+    if token:
+        return PelicanFileSystem(endpoint.federation, headers={"Authorization": f"Bearer {token}"})
+    return PelicanFileSystem(endpoint.federation)
 
 
-# --------------------------------------------------------------------------- listings
+# --------------------------------------------------------------------------- token (.env)
+
+ENV_FILE = REPO_ROOT / ".env"
+TOKEN_VAR = "BEARER_TOKEN"
+
+
+def load_token() -> str | None:
+    """The bearer token: TOKEN_VAR from .env, else from the environment. Never log it."""
+    token = ""
+    if ENV_FILE.is_file():
+        for line in ENV_FILE.read_text().splitlines():
+            m = re.match(rf"\s*(?:export\s+)?{TOKEN_VAR}\s*=\s*(.*)", line)
+            if m:
+                token = m.group(1).strip().strip("'\"").strip()
+    return token or os.environ.get(TOKEN_VAR, "").strip() or None
+
+
+def token_expiry(token: str) -> datetime | None:
+    """The `exp` claim of a JWT as local time, or None if it can't be read."""
+    try:
+        payload = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        return datetime.fromtimestamp(int(claims["exp"]))
+    except (IndexError, ValueError, KeyError, TypeError):
+        return None
+
 
 def remote_files(fs: PelicanFileSystem, path: str) -> dict[str, int]:
     """{relative path: size} of every file under a remote collection.
@@ -130,16 +149,6 @@ def remote_files(fs: PelicanFileSystem, path: str) -> dict[str, int]:
     return {name[len(base):]: int(info.get("size") or 0)
             for name, info in found.items()
             if info.get("type") != "directory" and name.startswith(base)}
-
-
-def local_files(path: Path) -> dict[str, int]:
-    """{relative posix path: size} of every file under a local directory."""
-    out = {}
-    for root, _dirs, names in os.walk(path):
-        for name in names:
-            p = Path(root, name)
-            out[p.relative_to(path).as_posix()] = p.stat().st_size
-    return out
 
 
 def remote_subfolders(fs: PelicanFileSystem, path: str) -> set[str]:
@@ -168,7 +177,7 @@ def check_folders_exist(fs: PelicanFileSystem, endpoint: Endpoint, folders: list
             available = set()
         except Exception as exc:  # noqa: BLE001
             log.error("Cannot list %s: %s: %s", url, type(exc).__name__, exc)
-            sys.exit("Pre-check failed: could not list the source; nothing was downloaded.")
+            sys.exit("Pre-check failed: could not list the source; no script was written.")
         log.info("Pre-check: %s has %d folder(s)", url, len(available))
         bad = [n for n in names if n not in available]
         for name in bad:
@@ -187,7 +196,302 @@ def check_folders_exist(fs: PelicanFileSystem, endpoint: Endpoint, folders: list
     log.info("Pre-check passed: all %d folder(s) exist in the source", len(folders))
 
 
-# --------------------------------------------------------------------------- tracking
+# --------------------------------------------------------------------------- pelican CLI scripts
+
+def encode_path(path: str) -> str:
+    """Percent-encode a raw namespace path exactly once, keeping '/'.
+
+    The only place paths are URL-encoded: '0%V Test 1' -> '0%25V%20Test%201'.
+    Local paths are never encoded.
+    """
+    return quote(path, safe="/")
+
+
+def cli_url(endpoint: Endpoint, folder: str = "", rel: str = "") -> str:
+    """pelican:// URL for `pelican object get|put`."""
+    return endpoint.federation + encode_path(endpoint.path(folder, rel))
+
+
+# --------------------------------------------------------------------------- origin lookup (director)
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):  # noqa: ANN002, ANN003
+        return None  # surface the 307 instead of following it
+
+
+_opener = urllib.request.build_opener(_NoRedirect)
+
+
+def _http(req: urllib.request.Request, timeout: float = 30) -> tuple[int, dict[str, str], bytes]:
+    # Some federation servers refuse Python's default User-Agent with 403.
+    req.add_header("User-Agent", "osdf-copy-scripts/1.0")
+    try:
+        with _opener.open(req, timeout=timeout) as resp:
+            return resp.status, dict(resp.headers), resp.read()
+    except urllib.error.HTTPError as err:
+        return err.code, dict(err.headers), err.read()
+
+
+def director_url(endpoint: Endpoint) -> str:
+    """The federation's director, from <federation host>/.well-known/pelican-configuration."""
+    host = urlparse(endpoint.federation).netloc
+    status, _, body = _http(urllib.request.Request(f"https://{host}/.well-known/pelican-configuration"))
+    if status != 200:
+        raise RuntimeError(f"federation discovery at {host} returned HTTP {status}")
+    return json.loads(body)["director_endpoint"].rstrip("/")
+
+
+@dataclass(frozen=True)
+class Origin:
+    url: str             # HTTPS URL of the object at its origin
+    require_token: bool  # the namespace needs a bearer token to read
+
+
+def origin_url(director: str, raw_path: str, attempts: int = 3) -> Origin:
+    """Where the origin serves `raw_path` (an unencoded namespace path).
+
+    Asks the director's origin endpoint and returns its redirect target without
+    following it, plus whether the namespace requires a token (from the
+    X-Pelican-Namespace header). The director needs no token for this.
+    Retries transient failures; raises RuntimeError otherwise.
+    """
+    url = f"{director}/api/v1.0/director/origin{encode_path(raw_path)}"
+    last = ""
+    for attempt in range(attempts):
+        try:
+            status, headers, _ = _http(urllib.request.Request(url))
+        except OSError as exc:
+            status, headers, last = 0, {}, f"{type(exc).__name__}: {exc}"
+        lower = {k.lower(): v for k, v in headers.items()}
+        location = lower.get("location", "")
+        if status in (302, 307) and location.startswith("https://"):
+            ns = lower.get("x-pelican-namespace", "")
+            return Origin(location, "require-token=true" in ns.replace(" ", "").lower())
+        if status:
+            last = f"HTTP {status}"
+        if status and status < 500:
+            break
+        time.sleep(2 ** attempt)
+    raise RuntimeError(f"director has no origin for {raw_path} ({last})")
+
+
+def origin_md5(url: str, token: str | None = None) -> str | None:
+    """The origin's MD5 of an object, base64 as in its `Digest: md5=...` header, or None."""
+    req = urllib.request.Request(url, method="HEAD", headers={"Want-Digest": "md5"})
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        status, headers, _ = _http(req, timeout=300)  # the origin may hash a big file first
+    except OSError:
+        return None
+    if status != 200:
+        return None
+    for part in {k.lower(): v for k, v in headers.items()}.get("digest", "").split(","):
+        algo, _, value = part.strip().partition("=")
+        if algo.lower() == "md5" and value:
+            return value
+    return None
+
+
+# One transfer: (source, target, size in bytes). A plan is [(folder, [Transfer, ...]), ...].
+Transfer = tuple[str, str, int]
+Plan = list[tuple[str, list[Transfer]]]
+
+# Commands a generated script can use, one line per file:
+#   fetch <https url> <local path> <size>    download with curl (defined in the script)
+#   pelican object get <pelican url> <local path>
+#   pelican object put <local path> <pelican url>
+FETCH = "fetch"
+PELICAN_GET = "pelican object get"
+PELICAN_PUT = "pelican object put"
+DOWNLOAD_COMMANDS = (FETCH, PELICAN_GET)
+
+_SECTION = re.compile(r"^# --- (.+): \d+ file\(s\), ")
+
+_FETCH_FUNCTION = r'''
+# fetch <url> <local path> <expected size>: download with curl into <path>.part,
+# check the size, then rename into place. curl -f never saves an error page;
+# --retry retries timeouts and HTTP 408/429/5xx with backoff (not 401/403/404).
+# With TOKEN=1 the token is reloaded from .env before every file and sent from
+# a private temp file (-H @file); 3 auth failures in a row stop the script.
+fetch() {
+  local url=$1 dst=$2 size=$3 got code auth=()
+  i=$((i + 1))
+  echo "[$i/$N] $dst"
+  mkdir -p "$(dirname "$dst")" || return 1
+  if [ "$TOKEN" = 1 ]; then load_token || exit 3; auth=(-H "@$AUTH_HEADER"); fi
+  if ! code=$(curl -f "${CURL_OUTPUT[@]}" --retry 4 --retry-connrefused --connect-timeout 30 \
+      ${auth[@]+"${auth[@]}"} -w '%{http_code}' -o "$dst.part" "$url"); then
+    rm -f "$dst.part"
+    if [ "$TOKEN" = 1 ] && { [ "$code" = 401 ] || [ "$code" = 403 ]; }; then
+      AUTH_FAILS=$((AUTH_FAILS + 1))
+      if [ "$AUTH_FAILS" -ge 3 ]; then
+        echo "Stopping: $AUTH_FAILS auth failures in a row (HTTP $code). The token may have" >&2
+        echo "expired (expiry: $(token_expiry)). Put a fresh $TOKEN_VAR in .env, then run" >&2
+        echo "scripts/verify.py to get a retry script for the remaining files." >&2
+        exit 3
+      fi
+    fi
+    return 1
+  fi
+  AUTH_FAILS=0
+  got=$(wc -c < "$dst.part" | tr -d ' ')
+  if [ "$got" != "$size" ]; then
+    echo "size mismatch: got $got bytes, expected $size" >&2
+    rm -f "$dst.part"; return 1
+  fi
+  mv -f "$dst.part" "$dst"
+}
+'''
+
+# Token handling for scripts that need one. The token is read from .env (or the
+# environment) and written only to a mktemp file (mode 600, removed on exit) that
+# curl reads as a header: it never appears in the script, argv or the output.
+_TOKEN_FUNCTIONS = r'''
+TOKEN_VAR=BEARER_TOKEN
+AUTH_HEADER=$(mktemp "${TMPDIR:-/tmp}/osdf-auth.XXXXXX") || exit 1
+trap 'rm -f "$AUTH_HEADER"' EXIT
+load_token() {
+  local tok=""
+  if [ -f .env ]; then
+    tok=$(sed -n -E "s/^[[:space:]]*(export[[:space:]]+)?$TOKEN_VAR[[:space:]]*=[[:space:]]*//p" .env \
+      | tail -n 1 | tr -d "\"' \r")
+  fi
+  [ -n "$tok" ] || tok=${BEARER_TOKEN:-}
+  if [ -z "$tok" ]; then echo "No token: set $TOKEN_VAR in .env" >&2; return 1; fi
+  printf 'Authorization: Bearer %s\n' "$tok" > "$AUTH_HEADER"
+}
+token_expiry() {  # the token's exp claim as local time; never prints the token
+  sed -n 's/^Authorization: Bearer //p' "$AUTH_HEADER" | python3 -c 'import sys, json, base64, datetime
+p = sys.stdin.read().strip().split(".")[1]; p += "=" * (-len(p) % 4)
+print(datetime.datetime.fromtimestamp(json.loads(base64.urlsafe_b64decode(p))["exp"]).strftime("%Y-%m-%d %H:%M"))' \
+    2>/dev/null || echo unknown
+}
+'''
+
+# Run once before the first file: stop early if the token is missing or rejected.
+_TOKEN_PREFLIGHT = r'''
+load_token || exit 1
+echo "Token expires: $(token_expiry)"
+code=$(curl -sS -o /dev/null -I -H "@$AUTH_HEADER" -w '%{http_code}' "$FIRST_URL")
+case "$code" in
+  200) echo "Token accepted by the origin." ;;
+  401|403) echo "Token rejected by the origin (HTTP $code): check $TOKEN_VAR in .env (expiry, scope)." >&2
+           exit 1 ;;
+  *) echo "Token check returned HTTP $code; continuing." >&2 ;;
+esac
+'''
+
+
+def write_transfer_script(path: Path, command: str, header: list[str], plan: Plan,
+                          generator: str, token: bool = False, progress: bool = False) -> None:
+    """Write a bash script with one `<command> '<src>' '<dst>'` line per file.
+
+    `command` is FETCH, PELICAN_GET or PELICAN_PUT. With `progress` (FETCH only)
+    curl draws a progress bar per file instead of running silently: the script's
+    CURL_OUTPUT line, which you can also edit by hand. With `token` (FETCH only) the
+    script sends BEARER_TOKEN from .env and checks it before the first file; the
+    header then has a `# Token:` line. Sections start with a
+    `# --- <folder>: N file(s), size` comment (read back by read_transfer_script).
+    A failed file doesn't stop the run; its source is appended to
+    logs/<script name>-run-<time>-failed.txt. Also writes <script>-files.csv
+    with folder, source, target and size.
+    """
+    n = sum(len(files) for _, files in plan)
+    total = sum(size for _, files in plan for _, _, size in files)
+    q = shlex.quote
+    lines = [
+        "#!/usr/bin/env bash",
+        f"# Generated by scripts/{generator} at {datetime.now().isoformat(timespec='seconds')}",
+        *[f"# {h}" for h in header],
+        *([f"# Token:   required ({TOKEN_VAR} from .env, read before every file)"] if token else []),
+        f"# Folders: {', '.join(folder for folder, _ in plan)}",
+        f"# Files:   {n} ({human_bytes(total)})",
+        "#",
+        f"# One `{command} <source> <target>` per file. Local paths are relative to",
+        "# the repo root (the script cd's there first). A failed file doesn't stop",
+        "# the run: its source is appended to the failed list in logs/.",
+        "",
+        "set -u",
+        'cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1',
+        "mkdir -p logs",
+        f'FAILED_LIST="logs/{path.stem}-run-$(date +%Y%m%d-%H%M%S)-failed.txt"',
+        ': > "$FAILED_LIST"',
+        "failed() { echo \"FAILED: $1\" >&2; printf '%s\\n' \"$1\" >> \"$FAILED_LIST\"; }",
+    ]
+    if command == FETCH:
+        lines += [
+            f"N={n}; i=0", f"TOKEN={int(token)}; AUTH_FAILS=0",
+            "# curl output per file: (-#) progress bar, (-sS) silent except errors.",
+            f"CURL_OUTPUT=({'-#' if progress else '-sS'})",
+            *_FETCH_FUNCTION.strip("\n").splitlines(),
+        ]
+        first = next((src for _, files in plan for src, _, _ in files), None)
+        if token:
+            lines += _TOKEN_FUNCTIONS.strip("\n").splitlines()
+            if first:
+                lines += ["", f"FIRST_URL={q(first)}", *_TOKEN_PREFLIGHT.strip("\n").splitlines()]
+    lines.append("")
+    for folder, files in plan:
+        size = sum(s for _, _, s in files)
+        summary = f"{folder}: {len(files)} file(s), {human_bytes(size)}"
+        lines.append(f"# --- {summary}")
+        lines.append(f"echo {q('=== ' + summary)}")
+        for src, dst, nbytes in files:
+            extra = f" {nbytes}" if command == FETCH else ""
+            lines.append(f"{command} {q(src)} {q(dst)}{extra} || failed {q(src)}")
+        lines.append("")
+    lines += [
+        'n_failed=$(wc -l < "$FAILED_LIST" | tr -d " ")',
+        f'echo "Done: $(({n} - n_failed))/{n} file(s) transferred, $n_failed failed."',
+        'if [ "$n_failed" -gt 0 ]; then echo "Failed sources: $FAILED_LIST"; exit 1; fi',
+        'rm -f "$FAILED_LIST"',
+        "",
+    ]
+    path.write_text("\n".join(lines))
+    path.chmod(0o755)
+
+    with open(path.with_name(path.stem + "-files.csv"), "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["folder", "source", "target", "size"])
+        for folder, files in plan:
+            w.writerows([folder, src, dst, size] for src, dst, size in files)
+
+
+def read_files_csv(path: Path) -> Plan:
+    """Read a <script>-files.csv back into a Plan (folders in file order)."""
+    plan: dict[str, list[Transfer]] = {}
+    with open(path, newline="") as fh:
+        for row in csv.DictReader(fh):
+            plan.setdefault(row["folder"], []).append((row["source"], row["target"], int(row["size"])))
+    return list(plan.items())
+
+
+def read_transfer_script(path: Path, commands: tuple[str, ...]
+                         ) -> tuple[dict[str, str], list[tuple[str, list[tuple[str, str]]]]]:
+    """Parse a script written by write_transfer_script.
+
+    Reads the lines that start with one of `commands`. Returns (header fields
+    such as {"Source": ...}, [(folder, [(src, dst), ...]), ...]).
+    """
+    header: dict[str, str] = {}
+    sections: list[tuple[str, list[tuple[str, str]]]] = []
+    for lineno, line in enumerate(path.read_text().splitlines(), 1):
+        if (m := _SECTION.match(line)):
+            sections.append((m.group(1), []))
+        elif line.startswith("# ") and ":" in line and not sections:
+            key, _, val = line[2:].partition(":")
+            header.setdefault(key.strip(), val.strip())
+        elif (cmd := next((c for c in commands if line.startswith(c + " ")), None)):
+            parts = shlex.split(line[len(cmd):])
+            # <command> <src> <dst> [size] || failed <src>
+            if len(parts) < 2 or not sections:
+                sys.exit(f"{path}:{lineno}: unexpected line: {line[:120]}")
+            sections[-1][1].append((parts[0], parts[1]))
+    return header, sections
+
+
+# --------------------------------------------------------------------------- output / logging
 
 def human_bytes(n: float) -> str:
     for unit in ("B", "KB", "MB", "GB", "TB"):
@@ -197,228 +501,16 @@ def human_bytes(n: float) -> str:
     return f"{n:.1f} TB"
 
 
-def human_secs(s: float) -> str:
-    s = int(s)
-    return f"{s // 3600}h{s % 3600 // 60:02d}m{s % 60:02d}s"
-
-
-class Manifest:
-    """CSV with one row per file, appended (and flushed) as each file finishes."""
-
-    FIELDS = ["folder", "file", "source", "destination", "expected_size", "actual_size",
-              "status", "attempts", "started", "finished", "seconds", "error"]
-
-    def __init__(self, path: Path):
-        self.path = path
-        self._fh = open(path, "w", newline="")
-        self._w = csv.DictWriter(self._fh, fieldnames=self.FIELDS)
-        self._w.writeheader()
-        self._lock = threading.Lock()
-
-    def row(self, **kw) -> None:
-        with self._lock:
-            self._w.writerow({k: kw.get(k, "") for k in self.FIELDS})
-            self._fh.flush()
-
-    def close(self) -> None:
-        self._fh.close()
-
-
-@dataclass
-class Item:
-    rel: str   # path relative to the folder
-    src: str   # remote namespace path or local path
-    dst: str   # local path or remote namespace path
-    size: int  # expected size in bytes
-
-
-class FolderTracker:
-    """Progress for one folder: overall tqdm bar, counters and periodic summary lines."""
-
-    def __init__(self, folder: str, total_bytes: int, total_files: int, interval: float):
-        self.folder, self.total_bytes, self.total_files = folder, total_bytes, total_files
-        self.done_bytes = 0
-        self.done_files = 0
-        self.failed_files = 0
-        self.lock = threading.Lock()
-        self.t0 = time.monotonic()
-        self.bar = tqdm(total=total_bytes, unit="B", unit_scale=True, unit_divisor=1000,
-                        desc=folder, position=0, dynamic_ncols=True, disable=None)
-        self._stop = threading.Event()
-        self._thread = None
-        if interval > 0:
-            self._thread = threading.Thread(target=self._periodic, args=(interval,), daemon=True)
-            self._thread.start()
-
-    def add_bytes(self, n: int) -> None:
-        with self.lock:
-            self.done_bytes += n
-        self.bar.update(n)
-
-    def file_done(self, ok: bool) -> None:
-        with self.lock:
-            if ok:
-                self.done_files += 1
-            else:
-                self.failed_files += 1
-        self.bar.set_postfix_str(f"{self.done_files}/{self.total_files} files"
-                                 + (f", {self.failed_files} failed" if self.failed_files else ""))
-
-    def summary(self) -> str:
-        with self.lock:
-            b, f, x = self.done_bytes, self.done_files, self.failed_files
-        elapsed = max(time.monotonic() - self.t0, 1e-6)
-        rate = b / elapsed
-        pct = 100 * b / self.total_bytes if self.total_bytes else 100.0
-        msg = (f"{human_bytes(b)} / {human_bytes(self.total_bytes)} ({pct:.0f}%), "
-               f"{f}/{self.total_files} files, {human_bytes(rate)}/s")
-        if x:
-            msg += f", {x} failed"
-        if rate > 0 and self.total_bytes > b:
-            msg += f", ETA {human_secs((self.total_bytes - b) / rate)}"
-        return msg
-
-    def _periodic(self, interval: float) -> None:
-        while not self._stop.wait(interval):
-            log.info("%s: %s", self.folder, self.summary())
-
-    def close(self) -> None:
-        self._stop.set()
-        if self._thread:
-            self._thread.join()
-        self.bar.close()
-
-
-class _FileCallback(Callback):
-    """fsspec callback: feeds byte progress into a per-file bar and the folder tracker."""
-
-    def __init__(self, tracker: FolderTracker, label: str, size: int):
-        super().__init__(size=size)
-        self.tracker = tracker
-        self.sent = 0  # bytes reported to the tracker for this attempt
-        self.bar = tqdm(total=size, unit="B", unit_scale=True, unit_divisor=1000,
-                        desc=label[-40:], leave=False, dynamic_ncols=True, disable=None)
-
-    def call(self, *args, **kwargs):
-        delta = (self.value or 0) - self.sent
-        if delta:
-            self.sent += delta
-            self.bar.update(delta)
-            self.tracker.add_bytes(delta)
-
-    def rollback(self) -> None:
-        """Undo this attempt's bytes (before a retry or on failure)."""
-        if self.sent:
-            self.tracker.add_bytes(-self.sent)
-            self.bar.reset()
-        self.sent = 0
-        self.value = 0
-
-    def close(self) -> None:
-        self.bar.close()
-
-
-def transfer_items(folder: str, items: list[Item], transfer: Callable[[Item, Callback], None],
-                   check_size: Callable[[Item], int] | None, manifest: Manifest, *,
-                   jobs: int, retries: int, interval: float) -> list[str]:
-    """Copy every item with retries, tracking each file. Returns problem strings.
-
-    `transfer(item, callback)` copies one file; `check_size(item)` returns the size
-    found at the destination afterwards (None disables the size check).
-    """
-    total = sum(i.size for i in items)
-    log.info("%s: %d file(s), %s to transfer", folder, len(items), human_bytes(total))
-    tracker = FolderTracker(folder, total, len(items), interval)
-
-    def one(item: Item) -> str | None:
-        started = datetime.now()
-        t0 = time.monotonic()
-        err = ""
-        actual: int | str = ""
-        attempts = 0
-        cb = _FileCallback(tracker, item.rel, item.size)
-        try:
-            for attempts in range(1, retries + 2):
-                try:
-                    transfer(item, cb)
-                    if check_size:
-                        actual = check_size(item)
-                        if actual != item.size:
-                            raise RuntimeError(f"size mismatch: expected {item.size}, got {actual}")
-                    # Account for any bytes the transfer didn't report through the callback.
-                    if cb.sent != item.size:
-                        tracker.add_bytes(item.size - cb.sent)
-                        cb.sent = item.size
-                    err = ""
-                    break
-                except Exception as exc:  # noqa: BLE001 - retry, then record the failure
-                    cb.rollback()
-                    err = f"{type(exc).__name__}: {exc}"
-                    if attempts <= retries:
-                        log.warning("%s/%s: attempt %d failed (%s); retrying",
-                                    folder, item.rel, attempts, err)
-                        time.sleep(min(5 * attempts, 30))
-        finally:
-            cb.close()
-        secs = time.monotonic() - t0
-        ok = not err
-        tracker.file_done(ok)
-        manifest.row(folder=folder, file=item.rel, source=item.src, destination=item.dst,
-                     expected_size=item.size, actual_size=actual,
-                     status="ok" if ok else "failed", attempts=attempts,
-                     started=started.isoformat(timespec="seconds"),
-                     finished=datetime.now().isoformat(timespec="seconds"),
-                     seconds=f"{secs:.1f}", error=err)
-        if ok:
-            log.info("OK   %s/%s  %s in %.1fs (%s/s)", folder, item.rel, human_bytes(item.size),
-                     secs, human_bytes(item.size / max(secs, 1e-6)))
-            return None
-        log.error("FAIL %s/%s  %s", folder, item.rel, err)
-        return f"{folder}/{item.rel}: {err}"
-
-    problems: list[str] = []
-    try:
-        if items:
-            # First file on its own: if a token has to be obtained (possibly via a
-            # browser login) it happens once, not in every worker at the same time.
-            if (p := one(items[0])):
-                problems.append(p)
-            with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
-                for fut in as_completed([pool.submit(one, it) for it in items[1:]]):
-                    if (p := fut.result()):
-                        problems.append(p)
-    finally:
-        tracker.close()
-    log.info("%s: finished: %s", folder, tracker.summary())
-    return problems
-
-
-def log_dry_run(folder: str, items: list[Item], manifest: Manifest) -> None:
-    for it in items:
-        log.info("would copy %s -> %s (%s)", it.src, it.dst, human_bytes(it.size))
-        manifest.row(folder=folder, file=it.rel, source=it.src, destination=it.dst,
-                     expected_size=it.size, status="dry-run")
-    log.info("%s: would copy %d file(s), %s", folder, len(items),
-             human_bytes(sum(i.size for i in items)))
-
-
-def rmtree_if_exists(path: Path) -> None:
-    if path.exists():
-        log.info("removing existing %s (re-download)", path)
-        shutil.rmtree(path)
-
-
-# --------------------------------------------------------------------------- output / logging
-
 _JWT = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*")
 
 
 class _RedactingStdout(io.TextIOBase):
     """Wraps stdout so bearer tokens (JWTs) are never echoed to the terminal.
 
-    pelicanfs echoes the output of its OIDC login helper, and its own token filter can
-    miss a token split across reads. Text is held until a newline (or a flush with no
-    possible token in it) and JWTs are replaced before reaching the real stdout.
+    pelicanfs echoes the output of `pelican token fetch` when it finds a token, and
+    its own token filter can miss a token split across reads. Text is held until a
+    newline (or a flush with no possible token in it) and JWTs are replaced before
+    reaching the real stdout.
     """
 
     class _Bytes:
@@ -463,25 +555,15 @@ class _RedactingStdout(io.TextIOBase):
         return self.real.fileno()
 
 
-class _TqdmHandler(logging.StreamHandler):
-    """Console log handler that prints above the progress bars instead of through them."""
-
-    def emit(self, record):
-        try:
-            tqdm.write(self.format(record), file=sys.stderr)
-        except Exception:  # noqa: BLE001
-            self.handleError(record)
-
-
-def setup_logging(name: str) -> tuple[Path, Manifest]:
+def setup_logging(name: str) -> Path:
+    """Log to stderr and logs/<name>-<timestamp>.log; returns the log file path."""
     if not isinstance(sys.stdout, _RedactingStdout):
         sys.stdout = _RedactingStdout(sys.stdout)
     LOG_DIR.mkdir(exist_ok=True)
-    stamp = f"{datetime.now():%Y%m%d-%H%M%S}"
-    logfile = LOG_DIR / f"{name}-{stamp}.log"
+    logfile = LOG_DIR / f"{name}-{datetime.now():%Y%m%d-%H%M%S}.log"
     fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S")
     fh = logging.FileHandler(logfile)
-    sh = _TqdmHandler()
+    sh = logging.StreamHandler(sys.stderr)
     for h in (fh, sh):
         h.setFormatter(fmt)
         log.addHandler(h)
@@ -494,57 +576,4 @@ def setup_logging(name: str) -> tuple[Path, Manifest]:
         lg.addHandler(fh)
         lg.addHandler(sh)
         lg.propagate = False
-    return logfile, Manifest(LOG_DIR / f"{name}-{stamp}-manifest.csv")
-
-
-# --------------------------------------------------------------------------- cli / summary
-
-def base_parser(description: str) -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description=description)
-    ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG,
-                    help=f"config file (default: {DEFAULT_CONFIG.relative_to(REPO_ROOT)})")
-    ap.add_argument("--use-token", action="store_true",
-                    help="authenticate with BEARER_TOKEN from .env or the environment "
-                         "(default: no token; pelicanfs may ask for a browser login)")
-    ap.add_argument("--only", nargs="+", metavar="FOLDER",
-                    help="process only these folders from the config")
-    ap.add_argument("--dry-run", action="store_true",
-                    help="list what would be copied; nothing is transferred or deleted")
-    ap.add_argument("--jobs", type=int, default=4,
-                    help="files transferred in parallel (default: 4)")
-    ap.add_argument("--retries", type=int, default=2,
-                    help="extra attempts per file after a failure (default: 2)")
-    ap.add_argument("--no-size-check", action="store_true",
-                    help="skip comparing each file's size at the destination")
-    ap.add_argument("--progress-interval", type=float, default=30, metavar="SECONDS",
-                    help="seconds between progress summary lines; 0 disables (default: 30)")
-    return ap
-
-
-def select_folders(cfg: Config, only: list[str] | None) -> list[str]:
-    if not only:
-        return cfg.folders
-    wanted = [o.strip("/") for o in only]
-    unknown = [w for w in wanted if w not in cfg.folders]
-    if unknown:
-        sys.exit(f"--only: not in config: {', '.join(unknown)}")
-    return wanted
-
-
-def summarize(results: dict[str, list[str]], logfile: Path, manifest: Manifest,
-              dry_run: bool = False) -> int:
-    manifest.close()
-    failed = {f: p for f, p in results.items() if p}
-    log.info("=" * 60)
-    if dry_run:
-        log.warning("DRY RUN: nothing was transferred or deleted")
-    log.info("Done: %d folder(s) ok, %d with problems", len(results) - len(failed), len(failed))
-    for folder, problems in failed.items():
-        log.error("[%s] %d problem(s)", folder, len(problems))
-        for p in problems[:20]:
-            log.error("    %s", p)
-        if len(problems) > 20:
-            log.error("    ... %d more (see manifest)", len(problems) - 20)
-    log.info("Log:      %s", logfile)
-    log.info("Manifest: %s", manifest.path)
-    return 1 if failed else 0
+    return logfile
