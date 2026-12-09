@@ -27,37 +27,32 @@ pelicanfs 1.5.0 can't list folders with 1.x.)
    itself (pelican does). A failed file doesn't stop it; failed sources are
    written to `logs/download-run-<time>-failed.txt`. In source URLs `%`, `#` and
    `?` are written as `%25`, `%23`, `%3F` (the CLI rejects a raw `%`).
-3. Upload `data/<source namespace>/<folder>` to `<target namespace>/<folder>` (writing usually
-   needs a token):
+3. Upload, also in two steps:
    ```
-   uv run scripts/upload.py --use-token
+   uv run scripts/upload.py [--script generated/download-<time>.sh] [--only FOLDER ...]
+   bash generated/upload-<time>.sh
    ```
+   `upload.py` reads a generated download script (default: the newest one) and
+   turns every `pelican object get <source> <local>` line into
+   `pelican object put <local> <target>`, mapping
+   `data/<source namespace>/<path>` -> `<target federation><target namespace>/<path>`
+   (target from `[target]` in the config). Files missing locally (failed
+   downloads) are left out and listed in `generated/upload-<time>-missing.txt`.
+   Failed uploads are written to `logs/upload-<time>-run-<time>-failed.txt`.
 
-Tokens: with `--use-token` the scripts send `BEARER_TOKEN` from `.env` (see
-`.env.example`) or the environment. Without it, pelicanfs finds a token itself,
-which can end in a browser (OIDC device) login prompt. Tokens are hidden from
-terminal output.
+Tokens: the Python scripts never handle tokens. Listing goes through pelicanfs,
+which gets one via `pelican token fetch` (tokens are hidden from its output);
+the generated scripts call `pelican`, which handles its own login.
 
-Common flags (both scripts):
+Generated files (`generated/` and `logs/` are git-ignored):
 
-| flag | effect |
+| file | contents |
 | --- | --- |
-| `--use-token` | authenticate with `BEARER_TOKEN` (default: no token) |
-| `--only A B` | process only these folders from the config |
-| `--dry-run` | list what would be copied; nothing transferred or deleted |
-| `--jobs N` | files transferred in parallel (default 4) |
-| `--retries N` | extra attempts per file after a failure (default 2) |
-| `--no-size-check` | skip comparing each file's size at the destination |
-| `--progress-interval S` | seconds between progress summary lines (default 30, 0 = off) |
+| `generated/<download\|upload>-<time>.sh` | one `pelican object get\|put` line per file |
+| `generated/<download\|upload>-<time>-files.csv` | folder, source, target, size per file |
+| `generated/upload-<time>-missing.txt` | files in the download script not present locally |
+| `logs/<download\|upload>-plan-<time>.log` | log of the planning run |
+| `logs/<script>-run-<time>-failed.txt` | sources that failed while running a generated script |
 
-Tracking a run:
-
-- live progress bars in the terminal (folder total + each file in flight)
-- an `OK` / `FAIL` log line per file, and a summary line per folder every
-  `--progress-interval` seconds (done/total, %, rate, ETA)
-- `logs/<download|upload>-<timestamp>.log`: everything except the bars
-- `logs/<download|upload>-<timestamp>-manifest.csv`: one row per file with
-  source, destination, expected/actual size, status, attempts, times and error
-
-Errors on one file or folder are logged and the run continues; a summary is
-printed at the end and the exit code is non-zero if anything failed.
+A failed file doesn't stop a generated script; it prints `Done: X/N` at the end
+and exits non-zero if anything failed.
