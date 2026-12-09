@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Step 2: upload every configured folder from data/ to the TARGET federation.
+"""Step 2: upload every configured folder from data/<source namespace>/ to the TARGET federation.
 
-data/<folder> is uploaded to <target federation><target namespace>/<folder>,
+data/<source namespace>/<folder> is uploaded to <target federation><target namespace>/<folder>,
 keeping the same layout. Writing normally needs a token: use --use-token.
 
     uv run scripts/upload.py --use-token [--only FOLDER ...] [--dry-run]
@@ -10,7 +10,6 @@ keeping the same layout. Writing normally needs a token: use --use-token.
 import sys
 
 from pelican_common import (
-    DATA_DIR,
     Item,
     base_parser,
     load_config,
@@ -28,12 +27,13 @@ from pelican_common import (
 
 def main() -> int:
     args = base_parser(__doc__.splitlines()[0]).parse_args()
-    cfg = load_config(args.config, need=("target",))
+    # The source namespace locates the staged files: data/<source namespace>/<folder>.
+    cfg = load_config(args.config, need=("source", "target"))
     folders = select_folders(cfg, args.only)
     token = read_token() if args.use_token else None
     logfile, manifest = setup_logging("upload")
     log.info("Uploading %d folder(s) from %s to %s",
-             len(folders), DATA_DIR, cfg.target.url())
+             len(folders), cfg.source.local_dir(), cfg.target.url())
     log.info("Authentication: %s", "BEARER_TOKEN" if token
              else "none given (pelicanfs may ask for a browser login)")
     if args.dry_run:
@@ -49,7 +49,7 @@ def main() -> int:
 
     results: dict[str, list[str]] = {}
     for i, folder in enumerate(folders, 1):
-        src = DATA_DIR / folder
+        src = cfg.source.local_dir(folder)
         dest = cfg.target.path(folder)
         log.info("-" * 60)
         log.info("[%d/%d] %s -> %s", i, len(folders), src, cfg.target.url(folder))

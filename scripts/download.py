@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Step 1: download every configured folder from the SOURCE federation into data/.
+"""Step 1: download every configured folder from the SOURCE federation into data/<namespace>/.
 
 Before anything is downloaded, every folder in the config is checked to exist in
 the source; if any is missing the run stops. Each folder is then re-downloaded
-from scratch: an existing data/<folder> is deleted first.
+from scratch: an existing data/<namespace>/<folder> is deleted first.
 
     uv run scripts/download.py [--use-token] [--only FOLDER ...] [--dry-run]
 """
@@ -38,7 +38,7 @@ def main() -> int:
     token = read_token() if args.use_token else None
     logfile, manifest = setup_logging("download")
     log.info("Downloading %d folder(s) from %s into %s",
-             len(folders), cfg.source.url(), DATA_DIR)
+             len(folders), cfg.source.url(), cfg.source.local_dir())
     log.info("Authentication: %s", "BEARER_TOKEN" if token
              else "none given (pelicanfs may ask for a browser login)")
     if args.dry_run:
@@ -67,7 +67,7 @@ def main() -> int:
     DATA_DIR.mkdir(exist_ok=True)
     for i, folder in enumerate(folders, 1):
         src = cfg.source.path(folder)
-        dest = DATA_DIR / folder
+        dest = cfg.source.local_dir(folder)
         log.info("-" * 60)
         log.info("[%d/%d] %s -> %s", i, len(folders), cfg.source.url(folder), dest)
         try:

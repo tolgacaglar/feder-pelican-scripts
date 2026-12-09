@@ -15,11 +15,12 @@ pelicanfs 1.5.0 can't list folders with 1.x.)
    the same folder layout under its own namespace.
 2. Download. Every folder in the config is first checked to exist in the source;
    if any is missing, nothing is downloaded. Each folder is then re-downloaded
-   from scratch into `data/<folder>`:
+   from scratch into `data/<namespace>/<folder>`, mirroring the source path
+   (e.g. `/ndp/private/feder/DiMES` -> `data/ndp/private/feder/DiMES`):
    ```
    uv run scripts/download.py [--use-token]
    ```
-3. Upload `data/<folder>` to `<target namespace>/<folder>` (writing usually
+3. Upload `data/<source namespace>/<folder>` to `<target namespace>/<folder>` (writing usually
    needs a token):
    ```
    uv run scripts/upload.py --use-token

@@ -53,6 +53,10 @@ class Endpoint:
         parts = [self.namespace.strip("/"), folder.strip("/"), rel.strip("/")]
         return "/" + "/".join(p for p in parts if p)
 
+    def local_dir(self, folder: str = "") -> Path:
+        """Local staging directory mirroring the namespace: data/<namespace>/<folder>."""
+        return DATA_DIR.joinpath(*PurePosixPath(self.path(folder)).parts[1:])
+
     def url(self, folder: str = "", rel: str = "") -> str:
         """Full pelican:// URL, for messages."""
         return self.federation + self.path(folder, rel)
