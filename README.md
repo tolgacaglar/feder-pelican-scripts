@@ -4,7 +4,9 @@ A repo to keep all the useful scripts used in FEDER, NDP, Pelican
 ## OSDF origin-to-origin copy
 
 Copies folders from a source Pelican federation to a target one, staging them
-locally in `data/` (git-ignored). Transfers use [pelicanfs](https://github.com/PelicanPlatform/pelicanfs).
+locally in `data/` (git-ignored). Listing uses
+[pelicanfs](https://github.com/PelicanPlatform/pelicanfs); downloads use `curl`
+straight from the origin; uploads use `pelican object put`.
 
 Environment is managed with [uv](https://docs.astral.sh/uv/): `uv sync` creates
 `.venv` from `pyproject.toml` / `uv.lock`. (`aiowebdav2` is pinned below 1.0:
@@ -16,42 +18,66 @@ pelicanfs 1.5.0 can't list folders with 1.x.)
 2. Download, in two steps:
    ```
    uv run scripts/download.py [--only FOLDER ...]   # plan: writes generated/download-<time>.sh
-   bash generated/download-<time>.sh                # download, one `pelican object get` per file
+   bash generated/download-<time>.sh                # download, one `fetch` (curl) per file
    ```
    `download.py` checks that every configured folder exists in the source (it
-   stops if any is missing), lists every file with pelicanfs, and writes a bash
-   script with one `pelican object get '<source>' '<target>'` line per file, plus
+   stops if any is missing), lists every file with pelicanfs, asks the
+   federation's director where each file is served (its origin URL, via
+   `/api/v1.0/director/origin/<path>`), and writes a bash script with one
+   `fetch '<origin url>' '<local path>' <size>` line per file, plus
    `generated/download-<time>-files.csv` (source, target, size). Targets mirror
    the source path: `/ndp/public/feder/bctf/...` -> `data/ndp/public/feder/bctf/...`.
-   The generated script needs the `pelican` CLI on `PATH` and handles no tokens
-   itself (pelican does). A failed file doesn't stop it; failed sources are
-   written to `logs/download-run-<time>-failed.txt`. In source URLs `%`, `#` and
-   `?` are written as `%25`, `%23`, `%3F` (the CLI rejects a raw `%`).
-3. Upload, also in two steps:
+
+   Why curl to the origin: the pelican client and the caches fail on names
+   containing `%` (e.g. `0%V Test 1`), while the origin serves them. URLs are
+   percent-encoded exactly once (`0%V Test 1` -> `0%25V%20Test%201`); local
+   paths keep the real names. `fetch` downloads to `<path>.part` with
+   `curl -f --retry 4` (never saves an error page; retries timeouts and 5xx with
+   backoff, not 404), checks the size against the listing, then renames it into
+   place. It sends no token, so it only works for public namespaces. A failed
+   file doesn't stop the script; failed sources are written to
+   `logs/download-<time>-run-<time>-failed.txt`.
+3. Verify the download:
+   ```
+   uv run scripts/verify.py [--script generated/download-<time>.sh] [--only FOLDER ...] [--checksums]
+   ```
+   Compares every local file with the size from the source listing
+   (`-files.csv`), which catches missing files, truncated downloads and error
+   messages saved in place of data. If anything is wrong it writes
+   `generated/verify-<time>-problems.csv` and `generated/retry-<time>.sh` (a
+   download script for just those files), and exits 1. `--checksums` also
+   compares each file's MD5 with the one the origin reports (slower: it reads
+   every file and asks the origin once per file).
+4. Upload, also in two steps:
    ```
    uv run scripts/upload.py [--script generated/download-<time>.sh] [--only FOLDER ...]
    bash generated/upload-<time>.sh
    ```
    `upload.py` reads a generated download script (default: the newest one) and
-   turns every `pelican object get <source> <local>` line into
+   turns every download line (`fetch <url> <local> <size>`) into
    `pelican object put <local> <target>`, mapping
    `data/<source namespace>/<path>` -> `<target federation><target namespace>/<path>`
-   (target from `[target]` in the config). Files missing locally (failed
-   downloads) are left out and listed in `generated/upload-<time>-missing.txt`.
+   (target from `[target]` in the config). Files missing locally, or whose size
+   differs from the source listing, are left out and listed in
+   `generated/upload-<time>-missing.txt`.
    Failed uploads are written to `logs/upload-<time>-run-<time>-failed.txt`.
 
 Tokens: the Python scripts never handle tokens. Listing goes through pelicanfs,
-which gets one via `pelican token fetch` (tokens are hidden from its output);
-the generated scripts call `pelican`, which handles its own login.
+which gets one via `pelican token fetch` if needed (tokens are hidden from its
+output); download scripts use no token (public namespaces only); upload scripts
+call `pelican`, which handles its own login.
 
 Generated files (`generated/` and `logs/` are git-ignored):
 
 | file | contents |
 | --- | --- |
-| `generated/<download\|upload>-<time>.sh` | one `pelican object get\|put` line per file |
+| `generated/download-<time>.sh` | one `fetch` (curl from the origin) line per file |
+| `generated/upload-<time>.sh` | one `pelican object put` line per file |
 | `generated/<download\|upload>-<time>-files.csv` | folder, source, target, size per file |
-| `generated/upload-<time>-missing.txt` | files in the download script not present locally |
-| `logs/<download\|upload>-plan-<time>.log` | log of the planning run |
+| `generated/upload-<time>-missing.txt` | files in the download script missing locally or of the wrong size |
+| `generated/verify-<time>-problems.csv` | files that failed `verify.py`, with expected/actual size |
+| `generated/retry-<time>.sh` | download lines for just those files |
+| `logs/<download\|upload>-plan-<time>.log`, `logs/verify-<time>.log` | log of the planning / verify run |
 | `logs/<script>-run-<time>-failed.txt` | sources that failed while running a generated script |
 
 A failed file doesn't stop a generated script; it prints `Done: X/N` at the end

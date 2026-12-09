@@ -5,11 +5,15 @@ This script does not download anything itself. It:
   1. checks that every folder in the config exists in the source (stops if not),
   2. lists every file in those folders (with pelicanfs: `pelican object ls -r`
      in pelican 26.0.2 fails on folders whose names contain spaces or '%'),
-  3. writes generated/download-<timestamp>.sh: one
-     `pelican object get <source> <target>` line per file, with targets under
-     data/<namespace>/<folder>/..., plus a CSV of the planned files.
+  3. asks the federation's director where each file is served (its origin
+     URL), and
+  4. writes generated/download-<timestamp>.sh: one
+     `fetch <origin url> <target> <size>` line per file (curl, no pelican
+     client and no caches), with targets under data/<namespace>/<folder>/...,
+     plus a CSV of the planned files.
 
-Run the generated script yourself afterwards; pelican handles the token itself:
+The pelican client and the caches can't fetch names containing '%'; the origin
+serves them when the path is encoded once. Run the generated script yourself:
 
     uv run scripts/download.py [--only FOLDER ...]
     bash generated/download-<timestamp>.sh
@@ -17,6 +21,7 @@ Run the generated script yourself afterwards; pelican handles the token itself:
 
 import argparse
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -25,12 +30,14 @@ from pelican_common import (
     GENERATED_DIR,
     REPO_ROOT,
     Plan,
+    FETCH,
     check_folders_exist,
-    cli_url,
+    director_url,
     human_bytes,
     load_config,
     log,
     make_fs,
+    origin_url,
     remote_files,
     select_folders,
     setup_logging,
@@ -46,6 +53,8 @@ def parse_args() -> argparse.Namespace:
                     help=f"config file (default: {DEFAULT_CONFIG.relative_to(REPO_ROOT)})")
     ap.add_argument("--only", nargs="+", metavar="FOLDER",
                     help="include only these folders from the config")
+    ap.add_argument("--lookups", type=int, default=8, metavar="N",
+                    help="parallel director lookups (default: 8)")
     return ap.parse_args()
 
 
@@ -60,6 +69,11 @@ def main() -> int:
     fs = make_fs(cfg.source)
     # Verify every configured folder exists before listing anything.
     check_folders_exist(fs, cfg.source, folders)
+    try:
+        director = director_url(cfg.source)
+    except Exception as exc:  # noqa: BLE001
+        sys.exit(f"Cannot find the director for {cfg.source.federation}: {exc}")
+    log.info("Director: %s", director)
 
     plan: Plan = []
     problems: list[str] = []
@@ -74,15 +88,24 @@ def main() -> int:
         if not files:
             log.warning("%s: source folder is empty", folder)
         local = cfg.source.local_dir(folder).relative_to(REPO_ROOT)
-        entries = [(cli_url(cfg.source, folder, rel), (local / rel).as_posix(), size)
-                   for rel, size in sorted(files.items())]
-        log.info("%s: %d file(s), %s", folder, len(entries),
-                 human_bytes(sum(s for _, _, s in entries)))
+        rels = sorted(files)
+        try:
+            with ThreadPoolExecutor(max(1, args.lookups)) as pool:
+                urls = list(pool.map(lambda rel: origin_url(director, cfg.source.path(folder, rel)),
+                                     rels))
+        except RuntimeError as exc:
+            log.error("%s: origin lookup failed: %s", folder, exc)
+            problems.append(folder)
+            continue
+        origins = sorted({u.split("/", 3)[2] for u in urls})
+        entries = [(url, (local / rel).as_posix(), files[rel]) for rel, url in zip(rels, urls)]
+        log.info("%s: %d file(s), %s, from %s", folder, len(entries),
+                 human_bytes(sum(s for _, _, s in entries)), ", ".join(origins) or "-")
         plan.append((folder, entries))
 
     GENERATED_DIR.mkdir(exist_ok=True)
     script = GENERATED_DIR / f"download-{datetime.now():%Y%m%d-%H%M%S}.sh"
-    write_transfer_script(script, "get", [f"Source:  {cfg.source.url()}"], plan)
+    write_transfer_script(script, FETCH, [f"Source:  {cfg.source.url()}"], plan, "download.py")
 
     n = sum(len(e) for _, e in plan)
     log.info("=" * 60)
@@ -91,7 +114,7 @@ def main() -> int:
     log.info("Listing: %s", script.with_name(script.stem + "-files.csv").relative_to(REPO_ROOT))
     log.info("Log:     %s", logfile.relative_to(REPO_ROOT))
     if problems:
-        log.error("Not in the script (listing failed): %s", ", ".join(problems))
+        log.error("Not in the script (listing or origin lookup failed): %s", ", ".join(problems))
         return 1
     log.info("Run it with:  bash %s", script.relative_to(REPO_ROOT))
     return 0
