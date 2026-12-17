@@ -16,8 +16,9 @@ You read that script and run it yourself.
 | 1. Plan the download | `uv run scripts/download.py` | done, tested on public and private namespaces |
 | 2. Download | `bash generated/download-<time>.sh` | done |
 | 3. Verify | `uv run scripts/verify.py` | done |
-| 4. Plan the upload | `uv run scripts/upload.py` | **not tested yet** |
-| 5. Upload | `bash generated/upload-<time>.sh` | **not tested yet** |
+| 4. Plan the upload | `uv run scripts/upload.py` | written; planning tested against the FEDER origin |
+| 5. Upload | `bash generated/upload-<time>.sh` | written; **not yet run on real data** |
+| 6. Verify the upload | `uv run scripts/verify.py --upload` | written |
 
 For the problems behind this design (`%` in object names, tokens, checking
 downloads), see [reports/](reports/).
@@ -113,25 +114,66 @@ uv run scripts/verify.py [--script generated/download-<time>.sh] [--only FOLDER 
   and `generated/retry-<time>.sh`, a download script for just those files, and
   exits 1. Run `bash generated/retry-<time>.sh`, then verify again.
 
-### 4–5. Upload (not tested yet): `scripts/upload.py`
+### 4. Plan the upload: `scripts/upload.py`
 
 ```bash
 uv run scripts/upload.py [--script generated/download-<time>.sh] [--only FOLDER ...] [--config FILE]
-bash generated/upload-<time>.sh
 ```
 
-`upload.py` reads a download plan (by default, the newest) and writes one
-`pelican object put <local path> <target url>` line per file, using `[target]`
-from the config.
+It reads a download plan (by default, the newest) with its `-files.csv`, and:
 
-Files that are missing locally or have the wrong size are left out and listed
-in `generated/upload-<time>-missing.txt`.
+1. Keeps the files that are present locally with the size the source listed.
+   The rest are listed in `generated/upload-<time>-missing.txt`.
+2. Asks the target federation's director which origin serves the target
+   namespace, which token issuer it uses, and whether reading needs a token.
+3. Checks the write token (`BEARER_TOKEN` in `.env`), and stops if:
+   - it isn't from the target's issuer;
+   - it has expired;
+   - its write scope (`storage.create` or `storage.modify`) doesn't cover
+     every target folder.
+4. Lists the target folders and leaves out files that are already there:
+   - with the same size: listed in `-already-there.txt`;
+   - with a different size: listed in `-conflicts.txt`, and the planner exits
+     1. `pelican object put` can't overwrite.
+5. Writes `generated/upload-<time>.sh` (one `put` line per file) and its
+   `-files.csv`.
 
-Still open:
+### 5. Upload: `bash generated/upload-<time>.sh`
 
-- The target namespace isn't set.
-- The upload needs a write token for the target.
-- `%` names may fail on upload, as they did on download.
+Each line is `put '<local path>' '<pelican url>' <size>`, with the URL encoded
+once, like downloads. `put`:
+
+- reloads the token from `.env` and hands it to `pelican` as a private
+  temporary file (`pelican object put -t <file>`, deleted on exit);
+- checks the origin first (`HEAD`). A file already there with the same size is
+  skipped. A different size counts as a failure, because `put` can't
+  overwrite;
+- uploads with `pelican object put`;
+- checks the origin again and fails the file unless the object exists under
+  the same name with the same size. `pelican object put` has been seen to
+  report success while dropping a file or cutting its name (`final?.txt` →
+  `final`).
+
+The script needs the `pelican` CLI on `PATH`, and stops at the start if the
+token is missing or expired. After 3 auth failures in a row (401/403 in
+`pelican`'s output) it stops with exit code 3. Refresh the token and run the
+same script again: files already uploaded are skipped. It ends with
+`Done: X uploaded, Y already there, Z failed`.
+
+### 6. Verify the upload: `scripts/verify.py --upload`
+
+```bash
+uv run scripts/verify.py --upload [--only FOLDER ...] [--checksums]
+uv run scripts/verify.py --script generated/upload-<time>.sh
+```
+
+Checks every planned file on the target origin (`HEAD`): missing, wrong size,
+or OK. With `--checksums`, it also compares the origin's MD5 with the local
+file's. If anything is wrong, it writes a problems CSV and a
+`retry-<time>.sh` of `put` lines for those files.
+
+Don't check uploads with `pelican object ls`: it shows names containing `%`
+under the folder's name.
 
 ### Tokens
 
@@ -139,7 +181,10 @@ The director says whether a namespace requires a token: `/ndp/public` doesn't,
 `/ndp/private` does. The scripts follow that answer, so the same workflow
 covers both.
 
-- **Public namespaces:** no token is used.
+Downloads and uploads use the same `BEARER_TOKEN` line in `.env`, so swap it
+between steps: a read token for the source, a write token for the target.
+
+- **Public namespaces:** no token is used for reading. Uploads always need one.
 - **Private namespaces:** put a read token in `.env` (git-ignored; keep it
   `chmod 600`):
 
@@ -176,8 +221,10 @@ Printed tokens are masked in the output and logs.
 | `generated/download-<time>.sh` | one `fetch` line per file |
 | `generated/download-<time>-files.csv` | folder, source URL, local path, size |
 | `generated/verify-<time>-problems.csv` | files that failed `verify.py`, with expected and actual size |
-| `generated/retry-<time>.sh` | download lines for just those files |
-| `generated/upload-<time>.sh`, `-files.csv` | one `pelican object put` line per file, and its listing |
+| `generated/retry-<time>.sh` | download or upload lines for just those files |
+| `generated/upload-<time>.sh`, `-files.csv` | one `put` line per file, and its listing |
 | `generated/upload-<time>-missing.txt` | planned files that are missing locally or have the wrong size |
+| `generated/upload-<time>-already-there.txt` | files already on the target with the same size (left out) |
+| `generated/upload-<time>-conflicts.txt` | files on the target with a different size (left out; put can't overwrite) |
 | `logs/download-plan-<time>.log`, `logs/upload-plan-<time>.log`, `logs/verify-<time>.log` | logs of the Python runs |
 | `logs/<script>-run-<time>-failed.txt` | sources that failed while a generated script ran |

@@ -129,14 +129,39 @@ def load_token() -> str | None:
     return token or os.environ.get(TOKEN_VAR, "").strip() or None
 
 
-def token_expiry(token: str) -> datetime | None:
-    """The `exp` claim of a JWT as local time, or None if it can't be read."""
+def token_claims(token: str) -> dict:
+    """The claims (payload) of a JWT, or {} if it can't be read. Never log the token."""
     try:
         payload = token.split(".")[1]
         claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-        return datetime.fromtimestamp(int(claims["exp"]))
-    except (IndexError, ValueError, KeyError, TypeError):
+        return claims if isinstance(claims, dict) else {}
+    except (IndexError, ValueError, TypeError):
+        return {}
+
+
+def token_expiry(token: str) -> datetime | None:
+    """The `exp` claim of a JWT as local time, or None if it can't be read."""
+    try:
+        return datetime.fromtimestamp(int(token_claims(token)["exp"]))
+    except (KeyError, ValueError, TypeError):
         return None
+
+
+def write_scope_covers(token: str, namespace: str, path: str) -> bool:
+    """Whether the token has storage.create or storage.modify covering `path`.
+
+    Scope paths are relative to the namespace (e.g. storage.create:/feder under
+    /ndp/private covers /ndp/private/feder/...).
+    """
+    rel = "/" + path.removeprefix(namespace.rstrip("/")).strip("/")
+    for scope in str(token_claims(token).get("scope", "")).split():
+        kind, _, spath = scope.partition(":")
+        if kind not in ("storage.create", "storage.modify"):
+            continue
+        spath = "/" + spath.strip("/")
+        if spath == "/" or rel == spath or rel.startswith(spath + "/"):
+            return True
+    return False
 
 
 def remote_files(fs: PelicanFileSystem, path: str) -> dict[str, int]:
@@ -245,6 +270,25 @@ def director_url(endpoint: Endpoint) -> str:
 class Origin:
     url: str             # HTTPS URL of the object at its origin
     require_token: bool  # the namespace needs a bearer token to read
+    namespace: str = ""  # the namespace prefix, e.g. /feder/public
+    issuer: str = ""     # the token issuer for that namespace
+
+    def base(self, raw_path: str) -> str:
+        """The origin's base URL (scheme://host:port), from a lookup of `raw_path`."""
+        enc = encode_path(raw_path)
+        if not self.url.endswith(enc):
+            raise RuntimeError(f"unexpected origin URL for {raw_path}: {self.url}")
+        return self.url[: len(self.url) - len(enc)]
+
+
+def _header_fields(value: str) -> dict[str, str]:
+    """Parse 'a=1, b=2' (as in X-Pelican-* headers) into {'a': '1', 'b': '2'}."""
+    fields = {}
+    for part in value.split(","):
+        key, _, val = part.strip().partition("=")
+        if key and val:
+            fields.setdefault(key.strip().lower(), val.strip())
+    return fields
 
 
 def origin_url(director: str, raw_path: str, attempts: int = 3) -> Origin:
@@ -265,14 +309,29 @@ def origin_url(director: str, raw_path: str, attempts: int = 3) -> Origin:
         lower = {k.lower(): v for k, v in headers.items()}
         location = lower.get("location", "")
         if status in (302, 307) and location.startswith("https://"):
-            ns = lower.get("x-pelican-namespace", "")
-            return Origin(location, "require-token=true" in ns.replace(" ", "").lower())
+            ns = _header_fields(lower.get("x-pelican-namespace", ""))
+            auth = _header_fields(lower.get("x-pelican-authorization", ""))
+            return Origin(location, ns.get("require-token", "").lower() == "true",
+                          ns.get("namespace", ""), auth.get("issuer", ""))
         if status:
             last = f"HTTP {status}"
         if status and status < 500:
             break
         time.sleep(2 ** attempt)
     raise RuntimeError(f"director has no origin for {raw_path} ({last})")
+
+
+def origin_size(url: str, token: str | None = None) -> tuple[int, int | None]:
+    """(HTTP status, Content-Length) of a HEAD request to the origin; status 0 on network errors."""
+    req = urllib.request.Request(url, method="HEAD")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        status, headers, _ = _http(req, timeout=60)
+    except OSError:
+        return 0, None
+    length = {k.lower(): v for k, v in headers.items()}.get("content-length")
+    return status, int(length) if status == 200 and length and length.isdigit() else None
 
 
 def origin_md5(url: str, token: str | None = None) -> str | None:
@@ -299,9 +358,10 @@ Plan = list[tuple[str, list[Transfer]]]
 
 # Commands a generated script can use, one line per file:
 #   fetch <https url> <local path> <size>    download with curl (defined in the script)
-#   pelican object get <pelican url> <local path>
-#   pelican object put <local path> <pelican url>
+#   put <local path> <pelican url> <size>    upload with pelican, checked on the origin
+#   pelican object get <pelican url> <local path>   (older download scripts)
 FETCH = "fetch"
+PUT = "put"
 PELICAN_GET = "pelican object get"
 PELICAN_PUT = "pelican object put"
 DOWNLOAD_COMMANDS = (FETCH, PELICAN_GET)
@@ -350,7 +410,8 @@ fetch() {
 _TOKEN_FUNCTIONS = r'''
 TOKEN_VAR=BEARER_TOKEN
 AUTH_HEADER=$(mktemp "${TMPDIR:-/tmp}/osdf-auth.XXXXXX") || exit 1
-trap 'rm -f "$AUTH_HEADER"' EXIT
+TOKEN_FILE=$(mktemp "${TMPDIR:-/tmp}/osdf-token.XXXXXX") || exit 1
+trap 'rm -f "$AUTH_HEADER" "$TOKEN_FILE" "${PUT_LOG:-}"' EXIT
 load_token() {
   local tok=""
   if [ -f .env ]; then
@@ -360,12 +421,18 @@ load_token() {
   [ -n "$tok" ] || tok=${BEARER_TOKEN:-}
   if [ -z "$tok" ]; then echo "No token: set $TOKEN_VAR in .env" >&2; return 1; fi
   printf 'Authorization: Bearer %s\n' "$tok" > "$AUTH_HEADER"
+  printf '%s' "$tok" > "$TOKEN_FILE"
 }
 token_expiry() {  # the token's exp claim as local time; never prints the token
   sed -n 's/^Authorization: Bearer //p' "$AUTH_HEADER" | python3 -c 'import sys, json, base64, datetime
 p = sys.stdin.read().strip().split(".")[1]; p += "=" * (-len(p) % 4)
 print(datetime.datetime.fromtimestamp(json.loads(base64.urlsafe_b64decode(p))["exp"]).strftime("%Y-%m-%d %H:%M"))' \
     2>/dev/null || echo unknown
+}
+token_expired() {  # exit status 0 if the token's exp claim is in the past
+  sed -n 's/^Authorization: Bearer //p' "$AUTH_HEADER" | python3 -c 'import sys, json, base64, time
+p = sys.stdin.read().strip().split(".")[1]; p += "=" * (-len(p) % 4)
+sys.exit(0 if json.loads(base64.urlsafe_b64decode(p))["exp"] < time.time() else 1)' 2>/dev/null
 }
 '''
 
@@ -383,11 +450,79 @@ esac
 '''
 
 
+# put <local path> <pelican url> <size>. pelican object put can't overwrite and
+# has been seen to drop or rename files with special characters without an
+# error, so every file is checked on the origin (HEAD) before and after.
+_PUT_FUNCTION = r'''
+redact() { sed -E 's/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/<token>/g'; }
+# remote_size <origin url>: the object's size at the origin, or nothing if it isn't there.
+remote_size() {
+  local auth=()
+  if [ "$READ_TOKEN" = 1 ]; then auth=(-H "@$AUTH_HEADER"); fi
+  # Only a 200 counts: a 404 also comes with headers (Content-Length: 0).
+  curl -sSI --retry 3 --connect-timeout 30 ${auth[@]+"${auth[@]}"} "$1" 2>/dev/null | tr -d '\r' \
+    | awk 'NR == 1 { ok = ($2 == "200") } tolower($1) == "content-length:" { n = $2 }
+           END { if (ok && n != "") print n }'
+}
+# put <local path> <pelican url> <size>: skip the file if the target already has it
+# with this size (a different size there is a failure: put can't overwrite),
+# upload it with `pelican object put -t <token file>`, then confirm on the origin
+# that it exists under this exact name with this size. The token is reloaded from
+# .env before every file; 3 auth failures in a row stop the script.
+put() {
+  local src=$1 url=$2 size=$3 check have
+  i=$((i + 1))
+  echo "[$i/$N] $src"
+  load_token || exit 3
+  check="$ORIGIN${url#"$FEDERATION"}"
+  have=$(remote_size "$check")
+  if [ "$have" = "$size" ]; then
+    echo "  already on the target with the same size, skipped"; SKIPPED=$((SKIPPED + 1)); return 0
+  elif [ -n "$have" ]; then
+    echo "  already on the target with a different size ($have bytes, expected $size): put can't overwrite it" >&2
+    return 1
+  fi
+  if ! pelican object put -t "$TOKEN_FILE" "$src" "$url" > "$PUT_LOG" 2>&1; then
+    redact < "$PUT_LOG" | tail -n 3 >&2
+    if grep -qiE '(^|[^0-9])40[13]([^0-9]|$)|forbidden|unauthori[sz]ed|permission denied' "$PUT_LOG"; then
+      AUTH_FAILS=$((AUTH_FAILS + 1))
+      if [ "$AUTH_FAILS" -ge 3 ]; then
+        echo "Stopping: $AUTH_FAILS auth failures in a row. The token may have expired" >&2
+        echo "(expiry: $(token_expiry)) or lack write scope. Put a fresh $TOKEN_VAR in .env," >&2
+        echo "then run this script again: files already uploaded are skipped." >&2
+        exit 3
+      fi
+    fi
+    return 1
+  fi
+  AUTH_FAILS=0
+  have=$(remote_size "$check")
+  if [ "$have" != "$size" ]; then
+    echo "  pelican reported success, but the origin has ${have:-no object} at this name" \
+         "(expected $size bytes): the name may have been changed" >&2
+    return 1
+  fi
+}
+'''
+
+# Run once before the first upload.
+_PUT_PREFLIGHT = r'''
+command -v pelican >/dev/null 2>&1 || { echo "The pelican CLI is not on PATH." >&2; exit 1; }
+load_token || exit 1
+echo "Token expires: $(token_expiry)"
+if token_expired; then echo "The $TOKEN_VAR in .env has expired: put a fresh one there." >&2; exit 1; fi
+'''
+
+
 def write_transfer_script(path: Path, command: str, header: list[str], plan: Plan,
-                          generator: str, token: bool = False, progress: bool = False) -> None:
+                          generator: str, token: bool = False, progress: bool = False,
+                          federation: str = "", origin: str = "", read_token: bool = False) -> None:
     """Write a bash script with one `<command> '<src>' '<dst>'` line per file.
 
-    `command` is FETCH, PELICAN_GET or PELICAN_PUT. With `progress` (FETCH only)
+    `command` is FETCH, PUT, PELICAN_GET or PELICAN_PUT. PUT scripts always use
+    the token (writes need one); they also need `federation` and `origin` (the
+    target origin's base URL, for checking each file) and `read_token` (whether
+    reading from the target needs the token too). With `progress` (FETCH only)
     curl draws a progress bar per file instead of running silently: the script's
     CURL_OUTPUT line, which you can also edit by hand. With `token` (FETCH only) the
     script sends BEARER_TOKEN from .env and checks it before the first file; the
@@ -404,7 +539,8 @@ def write_transfer_script(path: Path, command: str, header: list[str], plan: Pla
         "#!/usr/bin/env bash",
         f"# Generated by scripts/{generator} at {datetime.now().isoformat(timespec='seconds')}",
         *[f"# {h}" for h in header],
-        *([f"# Token:   required ({TOKEN_VAR} from .env, read before every file)"] if token else []),
+        *([f"# Token:   required ({TOKEN_VAR} from .env, read before every file)"]
+          if token or command == PUT else []),
         f"# Folders: {', '.join(folder for folder, _ in plan)}",
         f"# Files:   {n} ({human_bytes(total)})",
         "#",
@@ -431,6 +567,20 @@ def write_transfer_script(path: Path, command: str, header: list[str], plan: Pla
             lines += _TOKEN_FUNCTIONS.strip("\n").splitlines()
             if first:
                 lines += ["", f"FIRST_URL={q(first)}", *_TOKEN_PREFLIGHT.strip("\n").splitlines()]
+    if command == PUT:
+        if not (federation and origin):
+            raise ValueError("PUT scripts need federation and origin")
+        lines += [
+            f"N={n}; i=0; SKIPPED=0; AUTH_FAILS=0",
+            f"FEDERATION={q(federation)}",
+            f"ORIGIN={q(origin)}",
+            f"READ_TOKEN={int(read_token)}",
+            'PUT_LOG=$(mktemp "${TMPDIR:-/tmp}/osdf-put.XXXXXX") || exit 1',
+            *_TOKEN_FUNCTIONS.strip("\n").splitlines(),
+            *_PUT_FUNCTION.strip("\n").splitlines(),
+            "",
+            *_PUT_PREFLIGHT.strip("\n").splitlines(),
+        ]
     lines.append("")
     for folder, files in plan:
         size = sum(s for _, _, s in files)
@@ -438,12 +588,15 @@ def write_transfer_script(path: Path, command: str, header: list[str], plan: Pla
         lines.append(f"# --- {summary}")
         lines.append(f"echo {q('=== ' + summary)}")
         for src, dst, nbytes in files:
-            extra = f" {nbytes}" if command == FETCH else ""
+            extra = f" {nbytes}" if command in (FETCH, PUT) else ""
             lines.append(f"{command} {q(src)} {q(dst)}{extra} || failed {q(src)}")
         lines.append("")
+    done_line = (f'echo "Done: $(({n} - n_failed - SKIPPED)) uploaded, $SKIPPED already there, '
+                 f'$n_failed failed (of {n})."' if command == PUT else
+                 f'echo "Done: $(({n} - n_failed))/{n} file(s) transferred, $n_failed failed."')
     lines += [
         'n_failed=$(wc -l < "$FAILED_LIST" | tr -d " ")',
-        f'echo "Done: $(({n} - n_failed))/{n} file(s) transferred, $n_failed failed."',
+        done_line,
         'if [ "$n_failed" -gt 0 ]; then echo "Failed sources: $FAILED_LIST"; exit 1; fi',
         'rm -f "$FAILED_LIST"',
         "",
