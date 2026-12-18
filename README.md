@@ -117,7 +117,7 @@ uv run scripts/verify.py [--script generated/download-<time>.sh] [--only FOLDER 
 ### 4. Plan the upload: `scripts/upload.py`
 
 ```bash
-uv run scripts/upload.py [--script generated/download-<time>.sh] [--only FOLDER ...] [--config FILE]
+uv run scripts/upload.py [--script generated/download-<time>.sh] [--only FOLDER ...] [--progress] [--config FILE]
 ```
 
 It reads a download plan (by default, the newest) with its `-files.csv`, and:
@@ -154,11 +154,30 @@ once, like downloads. `put`:
   report success while dropping a file or cutting its name (`final?.txt` →
   `final`).
 
-The script needs the `pelican` CLI on `PATH`, and stops at the start if the
-token is missing or expired. After 3 auth failures in a row (401/403 in
-`pelican`'s output) it stops with exit code 3. Refresh the token and run the
-same script again: files already uploaded are skipped. It ends with
-`Done: X uploaded, Y already there, Z failed`.
+**Progress.** By default `pelican`'s output is captured, and only the last
+lines of a failure are shown. With `--progress`, `pelican` writes to the
+terminal instead, so you see its progress bar for each file. The bar only
+appears on a terminal: piped through `tee`, `pelican` prints nothing. To switch
+an existing script, edit its `PROGRESS=` line (`1` or `0`).
+
+**Token problems.** The script needs the `pelican` CLI on `PATH`, and stops at
+the start if the token is missing or expired. After a failed upload, it counts
+an auth failure if:
+
+- the captured output mentions 401/403 (without `--progress`; a rejected
+  token gives `Error status code: 403 Forbidden`);
+- or the token has expired;
+- or, for targets that need a token to read (`Reads: token required`), the
+  origin answers 401/403 to a `HEAD` request with the token. Public origins
+  ignore the token on reads, so this check isn't used there.
+
+After 3 auth failures in a row it stops with exit code 3. Refresh the token and
+run the same script again: files already uploaded are skipped. With
+`--progress` on a public target, a token that is still valid but rejected (for
+example, wrong scope) isn't detected this way, so each file just fails. The
+planner checks the scope beforehand.
+
+It ends with `Done: X uploaded, Y already there, Z failed`.
 
 ### 6. Verify the upload: `scripts/verify.py --upload`
 

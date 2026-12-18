@@ -464,13 +464,34 @@ remote_size() {
     | awk 'NR == 1 { ok = ($2 == "200") } tolower($1) == "content-length:" { n = $2 }
            END { if (ok && n != "") print n }'
 }
+# auth_failed <origin url>: after a failed upload, was the token the problem?
+# - without PROGRESS: pelican's captured output mentions 401/403 (a rejected
+#   token gives "Error status code: 403 Forbidden");
+# - the token's exp claim is in the past;
+# - if reading the target needs a token: the origin answers 401/403 to a HEAD
+#   with it (public origins ignore the token on reads, so this is skipped there).
+auth_failed() {
+  local code
+  if [ "$PROGRESS" != 1 ] &&
+     grep -qiE '(^|[^0-9])40[13]([^0-9]|$)|forbidden|unauthori[sz]ed|permission denied' "$PUT_LOG"; then
+    return 0
+  fi
+  if token_expired; then return 0; fi
+  if [ "$READ_TOKEN" = 1 ]; then
+    code=$(curl -sS -o /dev/null -I -H "@$AUTH_HEADER" --connect-timeout 30 -w '%{http_code}' "$1")
+    if [ "$code" = 401 ] || [ "$code" = 403 ]; then return 0; fi
+  fi
+  return 1
+}
 # put <local path> <pelican url> <size>: skip the file if the target already has it
 # with this size (a different size there is a failure: put can't overwrite),
 # upload it with `pelican object put -t <token file>`, then confirm on the origin
 # that it exists under this exact name with this size. The token is reloaded from
-# .env before every file; 3 auth failures in a row stop the script.
+# .env before every file; 3 auth failures in a row stop the script. With
+# PROGRESS=1 pelican writes to the terminal (its progress bar only shows there);
+# otherwise its output is captured and only the last lines of a failure shown.
 put() {
-  local src=$1 url=$2 size=$3 check have
+  local src=$1 url=$2 size=$3 check have rc
   i=$((i + 1))
   echo "[$i/$N] $src"
   load_token || exit 3
@@ -482,9 +503,14 @@ put() {
     echo "  already on the target with a different size ($have bytes, expected $size): put can't overwrite it" >&2
     return 1
   fi
-  if ! pelican object put -t "$TOKEN_FILE" "$src" "$url" > "$PUT_LOG" 2>&1; then
-    redact < "$PUT_LOG" | tail -n 3 >&2
-    if grep -qiE '(^|[^0-9])40[13]([^0-9]|$)|forbidden|unauthori[sz]ed|permission denied' "$PUT_LOG"; then
+  if [ "$PROGRESS" = 1 ]; then
+    pelican object put -t "$TOKEN_FILE" "$src" "$url"; rc=$?
+  else
+    pelican object put -t "$TOKEN_FILE" "$src" "$url" > "$PUT_LOG" 2>&1; rc=$?
+  fi
+  if [ "$rc" != 0 ]; then
+    if [ "$PROGRESS" != 1 ]; then redact < "$PUT_LOG" | tail -n 3 >&2; fi
+    if auth_failed "$check"; then
       AUTH_FAILS=$((AUTH_FAILS + 1))
       if [ "$AUTH_FAILS" -ge 3 ]; then
         echo "Stopping: $AUTH_FAILS auth failures in a row. The token may have expired" >&2
@@ -519,7 +545,9 @@ def write_transfer_script(path: Path, command: str, header: list[str], plan: Pla
                           federation: str = "", origin: str = "", read_token: bool = False) -> None:
     """Write a bash script with one `<command> '<src>' '<dst>'` line per file.
 
-    `command` is FETCH, PUT, PELICAN_GET or PELICAN_PUT. PUT scripts always use
+    `command` is FETCH, PUT, PELICAN_GET or PELICAN_PUT. With `progress`, PUT
+    scripts let pelican write to the terminal (its progress bar) instead of
+    capturing its output (the script's PROGRESS line). PUT scripts always use
     the token (writes need one); they also need `federation` and `origin` (the
     target origin's base URL, for checking each file) and `read_token` (whether
     reading from the target needs the token too). With `progress` (FETCH only)
@@ -575,6 +603,8 @@ def write_transfer_script(path: Path, command: str, header: list[str], plan: Pla
             f"FEDERATION={q(federation)}",
             f"ORIGIN={q(origin)}",
             f"READ_TOKEN={int(read_token)}",
+            "# pelican output: 1 = to the terminal, with its progress bar; 0 = captured, quiet.",
+            f"PROGRESS={int(progress)}",
             'PUT_LOG=$(mktemp "${TMPDIR:-/tmp}/osdf-put.XXXXXX") || exit 1',
             *_TOKEN_FUNCTIONS.strip("\n").splitlines(),
             *_PUT_FUNCTION.strip("\n").splitlines(),

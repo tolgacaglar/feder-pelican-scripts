@@ -217,7 +217,8 @@ def main() -> int:
             f"Target:  {header.get('Target', '')}",
             f"Origin:  {origin}",
             f"Reads:   {header.get('Reads', 'public')}",
-        ], retry, "verify.py", federation=federation, origin=origin, read_token=read_token)
+        ], retry, "verify.py", federation=federation, origin=origin, read_token=read_token,
+            progress="PROGRESS=1" in script.read_text())  # keep the original's choice
     else:
         # Older plans hold pelican:// sources; newer ones origin https:// URLs for fetch.
         command = FETCH if all(src.startswith("https://") for _, b in retry for src, _, _ in b) \

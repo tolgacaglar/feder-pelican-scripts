@@ -20,7 +20,7 @@ The generated script uploads each file with `pelican object put`, then checks
 on the target origin that the object exists under the same name with the same
 size. Run it yourself:
 
-    uv run scripts/upload.py [--script generated/download-<time>.sh] [--only FOLDER ...]
+    uv run scripts/upload.py [--script generated/download-<time>.sh] [--only FOLDER ...] [--progress]
     bash generated/upload-<timestamp>.sh
 """
 
@@ -69,6 +69,8 @@ def parse_args() -> argparse.Namespace:
                     help="download script to read (default: newest generated/download-*.sh)")
     ap.add_argument("--only", nargs="+", metavar="FOLDER",
                     help="include only these folders from the download script")
+    ap.add_argument("--progress", action="store_true",
+                    help="let pelican show its progress bar for each file in the generated script")
     return ap.parse_args()
 
 
@@ -195,7 +197,8 @@ def main() -> int:
         f"Target:  {cfg.target.url()}",
         f"Origin:  {origin}",
         f"Reads:   {'token required' if read_token else 'public'}",
-    ], plan, "upload.py", federation=cfg.target.federation, origin=origin, read_token=read_token)
+    ], plan, "upload.py", federation=cfg.target.federation, origin=origin, read_token=read_token,
+        progress=args.progress)
 
     n = sum(len(e) for _, e in plan)
     log.info("=" * 60)
