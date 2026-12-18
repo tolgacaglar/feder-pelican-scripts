@@ -1,28 +1,37 @@
-# Moving FEDER data out of OSDF: download challenges
+# Copying FEDER data from the NDP origin to the FEDER origin
 
-*Report written 2026-12-08 22:36 PST*
+*Report first written 2026-12-08 22:36 PST (download); updated 2026-12-17 16:32 PST (upload)*
 
 ## 1. Context
 
-The goal is to copy the FEDER folders from one OSDF origin to another, using
-local storage as a staging area. This report covers the download half: from the
-source origin to local disk.
+The goal is to copy the FEDER folders from the NDP origin to the FEDER origin,
+using local storage as a staging area: first download from the source, then
+upload to the target.
 
-| Copy | Source | Plan made | Files | Size |
-| --- | --- | --- | --- | --- |
-| Public | `pelican://osg-htc.org/ndp/public/feder` | 2026-12-08 21:34:00 PST | 404 | 4.9 GB |
-| Private | `pelican://osg-htc.org/ndp/private/feder` (18 folders) | 2026-12-08 22:00:57 PST | 141 | 24.8 GB |
+| Step | Copy | From | To | Plan made | Files | Size |
+| --- | --- | --- | --- | --- | --- | --- |
+| Download | Public | `pelican://osg-htc.org/ndp/public/feder` | `data/` | 2026-12-08 21:34:00 PST | 404 | 4.9 GB |
+| Download | Private | `pelican://osg-htc.org/ndp/private/feder` (18 folders) | `data/` | 2026-12-08 22:00:57 PST | 141 | 24.8 GB |
+| Upload | Public | `data/` | `pelican://osg-htc.org/feder/public` | 2026-12-17 15:23:35 PST | 388 | 4.9 GB |
+| Upload | Private | `data/` | `pelican://osg-htc.org/feder/private` (18 folders) | 2026-12-17 15:39:06 PST | 141 | 24.8 GB |
+
+The public upload has 388 files rather than 404. Fifteen `FIRST.md` files were
+already on the target with the same size, and one file was already there with
+a different size (see section 5).
 
 The private namespace holds large single objects. `access_testing` alone is
 23.8 GB, including one 17.9 GB SQLite file.
 
-The approaches I tried, in order:
+The approaches I tried for downloading, in order:
 
 1. The `pelican` command-line tool, with recursive get
 2. pelicanfs, the Python filesystem for Pelican
 3. Generated bash scripts calling `pelican object get` once per file
 4. Generated bash scripts calling `curl` once per file, straight against the
    origin (final)
+
+For uploading, I used generated bash scripts calling `pelican object put` once
+per file. Each file is checked on the target origin before and after the upload.
 
 ## 2. Challenge: special characters in object names
 
@@ -66,8 +75,14 @@ included, were later verified by size.
 **Trade-off.** Downloads skip the caching layer and read everything from the
 origin.
 
-**Follow-up.** Report the cache-to-origin bug for `%` names to the OSDF/Pelican
-operators, with the error messages above.
+**Uploading works; downloading doesn't.** `pelican object put`, given the
+target URL encoded once (`…/0%25V%20Test%201/…`), stores `%` names correctly.
+All 384 `%` files in `bctf` were uploaded this way to `/feder/public`, and each
+was confirmed on the FEDER origin by size and checksum. Reading the same kind of
+name back with `pelican object get` fails on the FEDER origin too, with the same
+Error code 2000. So the bug is in the client's reading path, not in how the
+objects are stored. Uploads can keep using `pelican`, while everything that
+reads (downloads, and the checks during upload) goes to the origin over HTTPS.
 
 **Other special characters: a round-trip test.** The FEDER data only has `%`
 and spaces, but other characters that mean something in a URL could cause
@@ -86,10 +101,9 @@ them again with `pelican object get -r`:
 
 What this shows:
 
-- **Upload can lose or rename files without an error.** `put -r` succeeded
-  while one file was never written and another was stored under a shorter
-  name. A successful upload therefore has to be checked against the local file
-  list afterwards.
+- **An upload can report success while losing or renaming a file.** So every
+  uploaded file has to be checked on the target, which the upload scripts do
+  (section 5).
 - **`?` is treated as the start of a query string**, so everything after it is
   dropped from the name.
 - **`#` comes back as `%23`.** `pelican object ls` returns names URL-encoded
@@ -98,10 +112,9 @@ What this shows:
 - **A recursive download stops at the first bad name**, so one problem file
   blocks every file after it.
 
-None of these characters occur in the FEDER data, but they need checking
-before any other dataset is copied this way. The download pipeline avoids the
-problem because it encodes each name once and fetches files one at a time from
-the origin, rather than using `get -r`.
+None of these characters occur in the FEDER data. The scripts encode each name
+once themselves, transfer files one at a time, and check every file on the
+origin.
 
 ## 3. Challenge: unreliable listing and transfer tools
 
@@ -158,6 +171,10 @@ all. For the private one it requires the token. One workflow covers both.
 on its own through a browser login (`pelican token fetch`) when none was given.
 Now it receives the token from `.env` explicitly.
 
+For each step, the appropriate token is saved in `.env` as `BEARER_TOKEN`: a
+read token for the source when downloading, and a write token for the target
+when uploading.
+
 **Short-lived tokens versus large transfers.** The token lasts about an hour.
 The private copy is 24.8 GB and can take much longer. The generated script
 handles this as follows:
@@ -180,7 +197,9 @@ handles this as follows:
 - I checked every generated script, CSV and log for the token, and it wasn't in
   any of them.
 
-## 5. Challenge: knowing a download is actually correct
+## 5. Challenge: knowing a transfer is actually correct
+
+### Downloads
 
 **Symptom.** A failing cache can answer with an error message where the data
 should be, for example a 196-byte "Unable to open …". A naive download would
@@ -198,24 +217,56 @@ reject 33 real files, including a 40-byte one.
   problem as missing, truncated, wrong size, or "error message instead of
   data".
 
-**Limitation.** The listing provides sizes but no checksums, so this copy was
-verified by file size only.
+**Limitation.** The listing provides sizes but no checksums, so the downloads
+were verified by file size only.
+
+### Uploads
+
+**Symptoms.**
+
+- An upload can report success while losing or renaming a file (section 2).
+- `pelican object put` never overwrites. Uploading a file that already exists
+  fails with "Error code 5012: remote object already exists".
+
+**Fix:**
+
+- Before writing the script, the planner lists the target folders. Files
+  already there with the same size are left out. Files there with a different
+  size are reported as conflicts and also left out.
+- For every file, the script asks the origin (`HEAD`) before uploading. If the
+  file is already there with the same size, it's skipped, so a rerun after an
+  interruption only uploads what's missing.
+- After `pelican object put`, it asks the origin again. The file counts as
+  uploaded only if it exists under exactly the same name with the same size.
+- `verify.py --upload` checks every planned file on the target origin, and with
+  `--checksums` compares the origin's MD5 with the local file's.
+
+**Result.** Both uploads passed `verify.py --upload --checksums`: 388/388
+public files and 141/141 private files. One public file was left out as a
+conflict: `access_testing/example.txt` is 24 bytes on the target and 446 bytes
+locally. It was left as it is.
 
 ## 6. Challenge: tracking progress and failures
 
 - **Plan, then run.** Python only generates a plain bash script, with one line
   per file. I can read it before running it, rerun it, or edit it.
-- **Folder check.** The planner stops before writing anything if a configured
-  folder doesn't exist. Names are matched case-sensitively, with a "did you
-  mean" hint.
-- **Tracking.** Each file prints `[i/N] <path>`, with an optional progress bar
-  per file (`--progress`). Failed files go to a list in `logs/`, and every
-  planning and verify run writes a log.
+- **Folder check.** The download planner stops before writing anything if a
+  configured folder doesn't exist. Names are matched case-sensitively, with a
+  "did you mean" hint.
+- **Tracking.** Each file prints `[i/N] <path>`. Failed files go to a list in
+  `logs/`, and every planning and verify run writes a log.
+- **Progress bars.** For downloads, `--progress` makes `curl` draw a bar per
+  file. For uploads, `pelican` draws its own bar, but only when it writes
+  straight to a terminal: piped through `tee`, it printed nothing at all. So
+  with `--progress` the upload script lets `pelican` write to the terminal
+  instead of capturing its output.
 
 ## 7. Final pipeline
 
 ```
-config → download.py (plan) → bash download-<time>.sh → verify.py → [bash retry-<time>.sh]
+config → download.py → bash download-<time>.sh → verify.py
+       → upload.py   → bash upload-<time>.sh   → verify.py --upload
+       (→ bash retry-<time>.sh after either verify, if needed)
 ```
 
 ### Step 0: setup (once)
@@ -225,8 +276,10 @@ uv sync                      # Python environment (pelicanfs, aiowebdav2<1.0)
 ```
 
 - Fill in `config/transfer.toml`: the source federation and namespace
-  (`/ndp/public/feder` or `/ndp/private/feder`) and the folder list.
-- For the private namespace, put `BEARER_TOKEN=…` in `.env`.
+  (`/ndp/public/feder` or `/ndp/private/feder`), the folder list, and the
+  target (`/feder/public` or `/feder/private`).
+- Save the appropriate token in `.env` as `BEARER_TOKEN` before each step.
+- The upload script needs the `pelican` CLI on `PATH`.
 
 ### Step 1: plan the download (`scripts/download.py`)
 
@@ -243,7 +296,8 @@ uv run scripts/download.py [--only FOLDER ...] [--progress]
 5. Looks up each file's origin URL with the director, 8 lookups at a time.
 6. Writes `generated/download-<time>.sh`, with one
    `fetch '<origin url>' '<local path>' <size>` line per file, and
-   `generated/download-<time>-files.csv`, with folder, source, local path and size.
+   `generated/download-<time>-files.csv`, with folder, source, local path and
+   size.
 
 Local paths mirror the namespace:
 `/ndp/private/feder/bctf/…` → `data/ndp/private/feder/bctf/…`.
@@ -263,7 +317,7 @@ bash generated/download-<time>.sh
 - A failed file doesn't stop the run. It prints `Done: X/N` at the end, and
   failures go to `logs/download-<time>-run-<time>-failed.txt`.
 
-### Step 3: verify (`scripts/verify.py`)
+### Step 3: verify the download (`scripts/verify.py`)
 
 ```bash
 uv run scripts/verify.py
@@ -274,32 +328,61 @@ uv run scripts/verify.py
   `generated/retry-<time>.sh`, and exits 1.
 - To fix them, run `bash generated/retry-<time>.sh`, then verify again.
 
+### Step 4: plan the upload (`scripts/upload.py`)
+
+```bash
+uv run scripts/upload.py --script generated/download-<time>.sh [--only FOLDER ...] [--progress]
+```
+
+1. Reads the download plan and keeps the files present locally with the listed
+   size.
+2. Asks the target's director which origin serves the target namespace, which
+   token issuer it uses, and whether reading needs a token.
+3. Checks the write token in `.env`: the right issuer, not expired, and write
+   scope covering every target folder.
+4. Lists the target and leaves out files already there (`-already-there.txt`)
+   and conflicts (`-conflicts.txt`).
+5. Writes `generated/upload-<time>.sh`, with one
+   `put '<local path>' '<pelican url>' <size>` line per file.
+
+### Step 5: upload (generated bash script)
+
+```bash
+bash generated/upload-<time>.sh
+```
+
+- Checks the token at the start.
+- For each file: asks the origin first (skip if already there), uploads with
+  `pelican object put`, then asks the origin again and fails the file unless it
+  is there under the same name with the same size.
+- After 3 auth failures in a row, it stops (exit code 3). Rerunning skips the
+  files already uploaded.
+- It ends with `Done: X uploaded, Y already there, Z failed`.
+
+### Step 6: verify the upload (`scripts/verify.py --upload`)
+
+```bash
+uv run scripts/verify.py --upload --checksums
+```
+
+- Checks every planned file on the target origin, by size and MD5.
+- On problems, writes a problems CSV and a retry script of `put` lines.
+
 ### Results
 
-| Copy | Plan made | Files | Size | Verified (size) |
-| --- | --- | --- | --- | --- |
-| Public | 2026-12-08 21:34:00 PST | 404 | 4.9 GB | 404/404 at 21:39:55 PST |
-| Private | 2026-12-08 22:00:57 PST | 141 | 24.8 GB | 141/141 present with correct size at 22:36 PST |
+| Step | Copy | Script run | Plan made | Files | Size | Verified |
+| --- | --- | --- | --- | --- | --- | --- |
+| Download | Public | `generated/download-20261208-213400.sh` | 2026-12-08 21:34:00 PST | 404 | 4.9 GB | 404/404 by size, 21:39:55 PST |
+| Download | Private | `generated/download-20261208-220057.sh` | 2026-12-08 22:00:57 PST | 141 | 24.8 GB | 141/141 present with correct size, 22:36 PST |
+| Upload | Public (`/feder/public`) | `generated/upload-20261217-152335.sh` | 2026-12-17 15:23:35 PST | 388 | 4.9 GB | 388/388 by size and checksum, 15:36:18 PST |
+| Upload | Private (`/feder/private`) | `generated/upload-20261217-153906.sh` | 2026-12-17 15:39:06 PST | 141 | 24.8 GB | 141/141 by size and checksum, 16:11:49 PST |
 
-## 8. Open issues
+Each script has a matching `-files.csv` next to it, listing every file it
+transfers. The public upload also wrote `upload-20261217-152335-already-there.txt`
+(the 15 files already on the target) and `upload-20261217-152335-conflicts.txt`
+(`example.txt`). The `generated/` folder is gitignored, so these files are not
+available in the repo.
 
-**Upload (not started).** The second half of the copy, from local disk to the
-target origin, has its own problems to work through. These include:
-
-- The target namespace isn't set yet.
-- The upload needs its own token, with write scope, which is likely from a
-  different issuer than the source's read token.
-- Special characters break uploads. In the round-trip test (section 2),
-  `pelican object put -r` reported success but didn't write `50%25.txt`, and
-  stored `final?.txt` as `final`. The 384 `%` files in `bctf` are therefore at
-  risk on upload, and the direct-to-origin workaround used for downloads isn't
-  automatically available for writes. Every upload must be checked against
-  the local file list afterwards.
-- Folders on the target may need to exist before files can be written into
-  them.
-
-**Download:**
-
-- The cache-to-origin bug for `%` names still has to be reported upstream.
-- Downloads depend on the origin's availability, because the caches are
-  bypassed.
+Of the 404 public files, 15 were already on the target and 1 was left out as a
+conflict (`access_testing/example.txt`, section 5). Everything else, including
+all 384 `%` files, was uploaded and verified.
