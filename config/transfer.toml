@@ -55,4 +55,4 @@ namespace  = "/ndp/private/feder"
 
 [target]
 federation = "pelican://osg-htc.org"
-namespace  = "/feder/public"
+namespace  = "/feder/private"
