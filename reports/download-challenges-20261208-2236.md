@@ -8,10 +8,10 @@ The goal is to copy the FEDER folders from one OSDF origin to another, using
 local storage as a staging area. This report covers the download half: from the
 source origin to local disk.
 
-| Copy | Source | Plan made | Files | Size |
-| --- | --- | --- | --- | --- |
-| Public | `pelican://osg-htc.org/ndp/public/feder` | 2026-12-08 21:34:00 PST | 404 | 4.9 GB |
-| Private | `pelican://osg-htc.org/ndp/private/feder` (18 folders) | 2026-12-08 22:00:57 PST | 141 | 24.8 GB |
+| Copy    | Source                                                   | Plan made               | Files | Size    |
+| ------- | -------------------------------------------------------- | ----------------------- | ----- | ------- |
+| Public  | `pelican://osg-htc.org/ndp/public/feder`               | 2026-12-08 21:34:00 PST | 404   | 4.9 GB  |
+| Private | `pelican://osg-htc.org/ndp/private/feder` (18 folders) | 2026-12-08 22:00:57 PST | 141   | 24.8 GB |
 
 The private namespace holds large single objects. `access_testing` alone is
 23.8 GB, including one 17.9 GB SQLite file.
@@ -37,14 +37,14 @@ Many paths also contain spaces. None of the `%` files would download.
 
 **What I tried:**
 
-| Attempt | Result |
-| --- | --- |
-| Raw `%` in the URL | The client rejects it: "invalid URL escape" |
-| `%` encoded once (`%25`) | The client's pre-download check fails: "Error code 2000: no object server could confirm whether … is a collection; refusing to download" |
-| `%` encoded twice (`%2525`) | Passes that check, but the caches then look for a literal `%25` ("no such file"). Some caches return HTTP 500 "Malformed input to a URL function" |
-| `pelican object get` pinned to one cache (`-c`) | Same Error code 2000: the check runs before any cache is contacted |
-| `curl` to each cache (SDSC, UCSD-T2, LIGO), path encoded once | HTTP 500 "Unable to open … input/output error", unchanged over several minutes of retries |
-| Spaces written as `\ ` | The backslash became part of the path |
+| Attempt                                                         | Result                                                                                                                                              |
+| --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Raw `%` in the URL                                            | The client rejects it: "invalid URL escape"                                                                                                         |
+| `%` encoded once (`%25`)                                    | The client's pre-download check fails: "Error code 2000: no object server could confirm whether … is a collection; refusing to download"           |
+| `%` encoded twice (`%2525`)                                 | Passes that check, but the caches then look for a literal `%25` ("no such file"). Some caches return HTTP 500 "Malformed input to a URL function" |
+| `pelican object get` pinned to one cache (`-c`)             | Same Error code 2000: the check runs before any cache is contacted                                                                                  |
+| `curl` to each cache (SDSC, UCSD-T2, LIGO), path encoded once | HTTP 500 "Unable to open … input/output error", unchanged over several minutes of retries                                                          |
+| Spaces written as `\ `                                        | The backslash became part of the path                                                                                                               |
 
 **Cause.** In every error message the server shows the name decoded correctly
 (`0%V Test 1`). So the encoding was right, and the failure is on the server
@@ -75,12 +75,12 @@ similar trouble. I made four test files, uploaded them with
 `pelican object put -r`, listed them with `pelican object ls`, and downloaded
 them again with `pelican object get -r`:
 
-| File uploaded | After `put -r` (from `ls`) | After `get -r` |
-| --- | --- | --- |
-| `100%AB.csv` (`%` followed by two hex digits) | listed as `100%AB.csv` | not downloaded |
-| `50%25.txt` (name literally contains `%25`) | **not written**, though `put -r` reported no error | — |
-| `run#3.csv` (`#`) | listed as `run%233.csv` | not downloaded |
-| `final?.txt` (`?`) | listed as **`final`**: the name was cut at `?` | downloaded as `final` |
+| File uploaded                                     | After `put -r` (from `ls`)                             | After `get -r`        |
+| ------------------------------------------------- | ---------------------------------------------------------- | ----------------------- |
+| `100%AB.csv` (`%` followed by two hex digits) | listed as `100%AB.csv`                                   | not downloaded          |
+| `50%25.txt` (name literally contains `%25`)   | **not written**, though `put -r` reported no error | —                      |
+| `run#3.csv` (`#`)                             | listed as `run%233.csv`                                  | not downloaded          |
+| `final?.txt` (`?`)                            | listed as **`final`**: the name was cut at `?`   | downloaded as `final` |
 
 `get -r` failed after downloading only `final`.
 
@@ -144,10 +144,10 @@ themselves, which meant trying the same file without a cache.
 whether the namespace requires a token (`require-token` in its
 `X-Pelican-Namespace` header):
 
-| Namespace | Origin | `require-token` |
-| --- | --- | --- |
-| `/ndp/public` | `mo-ndp-origin.nationalresearchplatform.org:1095` | `false` |
-| `/ndp/private` | `mo-ndp-origin.nationalresearchplatform.org:8445` | `true` |
+| Namespace        | Origin                                              | `require-token` |
+| ---------------- | --------------------------------------------------- | ----------------- |
+| `/ndp/public`  | `mo-ndp-origin.nationalresearchplatform.org:1095` | `false`         |
+| `/ndp/private` | `mo-ndp-origin.nationalresearchplatform.org:8445` | `true`          |
 
 The planner reads this answer. For the public namespace it uses no token at
 all. For the private one it requires the token. One workflow covers both.
@@ -276,10 +276,10 @@ uv run scripts/verify.py
 
 ### Results
 
-| Copy | Plan made | Files | Size | Verified (size) |
-| --- | --- | --- | --- | --- |
-| Public | 2026-12-08 21:34:00 PST | 404 | 4.9 GB | 404/404 at 21:39:55 PST |
-| Private | 2026-12-08 22:00:57 PST | 141 | 24.8 GB | 141/141 present with correct size at 22:36 PST |
+| Copy    | Plan made               | Files | Size    | Verified (size)                                |
+| ------- | ----------------------- | ----- | ------- | ---------------------------------------------- |
+| Public  | 2026-12-08 21:34:00 PST | 404   | 4.9 GB  | 404/404 at 21:39:55 PST                        |
+| Private | 2026-12-08 22:00:57 PST | 141   | 24.8 GB | 141/141 present with correct size at 22:36 PST |
 
 ## 8. Open issues
 
